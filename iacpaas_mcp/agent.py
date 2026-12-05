@@ -69,8 +69,8 @@ async def run_agent(client, question, model, ollama_url, trace_file, max_steps=N
     ollama_url = llm_config.endpoint or ollama_url
     if mode not in {'adaptive','knowledge','raw'}:
         raise ValueError('Неизвестный режим агента')
-    if llm_config.cloud and mode == "raw":
-        raise ValueError("Для облачной модели выберите adaptive или knowledge")
+    if llm_config.provider != "ollama" and mode == "raw":
+        raise ValueError("Режим raw доступен для Ollama. Выберите adaptive или knowledge.")
     try:
         if mode == 'adaptive':
             from .adaptive_agent import run_adaptive_agent
@@ -82,7 +82,7 @@ async def run_agent(client, question, model, ollama_url, trace_file, max_steps=N
         return await _run_agent(client, question, model, ollama_url, trace_file, max_steps,
                                 approve, history, on_event, resource_path)
     finally:
-        if not llm_config.cloud and os.getenv("AGENT_UNLOAD_AFTER_REQUEST", "false").lower() == "true":
+        if llm_config.provider == "ollama" and os.getenv("AGENT_UNLOAD_AFTER_REQUEST", "false").lower() == "true":
             await unload_model(model, ollama_url)
 
 
@@ -263,12 +263,13 @@ async def main_async(args):
 
 
 def main():
+    from .llm import PROVIDERS
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     load_dotenv(ENV_FILE)
     parser = argparse.ArgumentParser()
     parser.add_argument("question", nargs="?", default="Какие базы доступны? Посчитай вершины и дуги в первой базе.")
-    parser.add_argument("--provider", choices=["ollama","openai","anthropic","gemini","deepseek","openrouter"], default=None)
+    parser.add_argument("--provider", choices=PROVIDERS, default=None)
     parser.add_argument("--model", default=None)
     parser.add_argument("--ollama-url", default=os.getenv("OLLAMA_URL", "http://127.0.0.1:11434"))
     parser.add_argument("--mcp-url", default="")

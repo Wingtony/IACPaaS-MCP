@@ -31,7 +31,7 @@ from .server import PROJECT, build_server
 from .provenance import SNAPSHOTS
 from .auth import connect_account
 from .credentials import account_status
-from .llm import get_config, public_settings, save_settings, complete
+from .llm import local_models, model_is_available, PROVIDERS, get_config, public_settings, save_settings, complete
 
 STATIC = Path(__file__).resolve().parent / "static"
 
@@ -178,7 +178,7 @@ def create_app(db_path=None, server=None, open_url=None, shutdown_callback=None,
 
     async def stop_application(request):
         if os.getenv('ATLAS_DOCKER','false').lower()=='true':
-            return JSONResponse({"error":"Контейнер останавливается командой docker compose stop atlas; Ollama управляется отдельно"},status_code=409)
+            return JSONResponse({"error":"Контейнер останавливается командой docker compose stop atlas; Сервер модели управляется отдельно"},status_code=409)
         if shutdown_callback is None:
             return JSONResponse({"error":"Остановка доступна при штатном запуске приложения"},status_code=409)
         for run in runs.values():
@@ -190,17 +190,13 @@ def create_app(db_path=None, server=None, open_url=None, shutdown_callback=None,
         selected = get_config(default_model=model)
         online = False
         model_available = False
-        try:
-            if selected.cloud:
-                raise ValueError("Cloud mode does not probe Ollama")
-            async with httpx.AsyncClient(timeout=2) as http:
-                response = await http.get(selected.ollama_url + "/api/tags")
-                response.raise_for_status()
-                names = [item["name"] for item in response.json().get("models", [])]
+        if not selected.cloud:
+            try:
+                names = await local_models(selected, timeout=2)
                 online = True
-                model_available = any(name == selected.model or name.removesuffix(":latest") == selected.model.removesuffix(":latest") for name in names)
-        except (httpx.HTTPError, ValueError, KeyError):
-            pass
+                model_available = model_is_available(selected, names)
+            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                pass
         if selected.cloud:
             model_available = bool(selected.api_key)
         async with Client(mcp) as client:
@@ -219,7 +215,7 @@ def create_app(db_path=None, server=None, open_url=None, shutdown_callback=None,
             previous = get_config(default_model=model)
             save_settings(await request.json())
             current = get_config(default_model=model)
-            if shutdown_callback is not None and os.getenv('ATLAS_MANAGE_OLLAMA','true').lower()=='true' and not previous.cloud and (current.cloud or previous.model != current.model or previous.endpoint != current.endpoint):
+            if shutdown_callback is not None and os.getenv('ATLAS_MANAGE_OLLAMA','true').lower()=='true' and previous.provider == 'ollama' and (current.provider != 'ollama' or previous.model != current.model or previous.endpoint != current.endpoint):
                 await unload_model(previous.model,previous.ollama_url)
             return JSONResponse(public_settings(model))
         except (ValueError, TypeError, OSError):
@@ -228,14 +224,14 @@ def create_app(db_path=None, server=None, open_url=None, shutdown_callback=None,
     async def check_model(request):
         selected = get_config(default_model=model)
         if not selected.cloud:
+            name = PROVIDERS[selected.provider]["name"]
             try:
-                async with httpx.AsyncClient(timeout=10,follow_redirects=False) as http:
-                    response=await http.get(selected.ollama_url+'/api/tags');response.raise_for_status()
-                names=[m['name'] for m in response.json().get('models',[])]
-                found=any(n.removesuffix(':latest')==selected.model.removesuffix(':latest') for n in names)
-                return JSONResponse({'model':selected.model,'endpoint':selected.ollama_url,'models':names,'available':found,'local':True})
-            except (httpx.HTTPError,ValueError,KeyError):
-                return JSONResponse({'error':'Контейнер не может подключиться к Ollama. Проверьте адрес ПК, OLLAMA_HOST, порт и firewall.'},status_code=400)
+                names = await local_models(selected, timeout=10)
+                endpoint = selected.endpoint if selected.provider == 'llama_cpp' else selected.ollama_url
+                return JSONResponse({'model': selected.model, 'endpoint': endpoint, 'models': names,
+                                     'available': model_is_available(selected, names), 'local': True, 'service': name})
+            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+                return JSONResponse({'error': f'Не удалось подключиться к {name}. Проверьте запуск сервера, адрес и порт.'}, status_code=400)
         if lock.locked():
             return JSONResponse({"error":"Дождитесь завершения текущего запроса"},status_code=409)
         # Explicit user action: a tiny billable API call, without history or DB.
@@ -531,7 +527,7 @@ def create_app(db_path=None, server=None, open_url=None, shutdown_callback=None,
         await asyncio.gather(*tasks, return_exceptions=True)
         if shutdown_callback is not None and os.getenv('ATLAS_MANAGE_OLLAMA','true').lower()=='true':
             selected = get_config(default_model=model)
-            if not selected.cloud: await unload_model(selected.model,selected.ollama_url)
+            if selected.provider == 'ollama': await unload_model(selected.model,selected.ollama_url)
 
     app = Starlette(lifespan=lifespan, routes=[Route("/", index), Route("/api/health",health),Route("/api/app/stop",stop_application,methods=["POST"]),Route("/api/status", status),
         Route("/api/chats", chats, methods=["GET", "POST"]), Route("/api/chats/{chat_id}", chat_item, methods=["GET", "DELETE"]),

@@ -77,10 +77,10 @@ def ensure_ollama():
 
 def start_app(open_browser=True, progress=lambda message:None):
     load_dotenv(ENV_FILE,override=True)
-    cloud = get_config().cloud
+    selected = get_config()
     LOGS.mkdir(parents=True,exist_ok=True)
     if not healthy():
-        if not cloud:
+        if selected.provider == "ollama":
             progress("Запускаю службу Ollama…")
             if os.name == "nt":
                 startup=subprocess.run(["powershell.exe","-NoProfile","-ExecutionPolicy","Bypass","-File",str(ROOT/"Start-Ollama.ps1")],capture_output=True,timeout=90,creationflags=HIDDEN)
@@ -105,8 +105,10 @@ def start_app(open_browser=True, progress=lambda message:None):
         if serving.get("instance_id")==instance:
             STATE.write_text(json.dumps({"pid":serving["pid"],"instance_id":instance}),encoding="utf-8")
     if open_browser:webbrowser.open(WEB)
-    if cloud:
+    if selected.cloud:
         return "Web запущен. Выбрана облачная модель; Ollama не загружается."
+    if selected.provider == "llama_cpp":
+        return "Web запущен. Выбран внешний сервер llama.cpp."
     progress("Сайт работает. Загружаю Qwen в память…")
     context,_,output=context_settings()
     options={"num_ctx":context,"num_predict":output}
@@ -137,9 +139,14 @@ def stop_app(progress=lambda message:None):
     for _ in range(60):
         if not healthy():break
         time.sleep(.3)
+    selected = get_config()
+    if selected.provider != "ollama":
+        if healthy():
+            raise RuntimeError("Веб-сервер ещё отвечает. Проверьте окно запуска.")
+        return "Web остановлен. Внешний сервер модели управляется отдельно."
     progress("Освобождаю память Qwen…")
-    url=configured_ollama_url()
-    model=os.getenv("OLLAMA_MODEL","qwen-agent")
+    url=selected.ollama_url
+    model=selected.model
     try:
         httpx.post(url+"/api/generate",json={"model":model,"keep_alive":0},timeout=30).raise_for_status()
         for _ in range(20):

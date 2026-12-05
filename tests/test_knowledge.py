@@ -60,6 +60,62 @@ def test_composition_preserves_ranges_and_source_identity():
     assert "Химический элемент" not in result["answer"]
 
 
+@pytest.mark.parametrize(
+    "bound, iron_kind, expected_status, expected_text",
+    [("lower", "Не более", "empty", "Сумму по данным базы вычислить нельзя"),
+     ("upper", "Не более", "ok", "**41.8 %**"),
+     ("lower", "Числовой интервал", "ok", "**39.1 %**")],
+)
+def test_sum_bounds_requires_each_requested_boundary(bound, iron_kind, expected_status, expected_text):
+    data = graphs()
+    alloy = material("ХН58В", 39, 41)
+    alloy["successors"][0]["successors"].append(component("Fe", 0.1, 0.8, iron_kind))
+    data[MATERIALS]["successors"][0]["successors"].append(alloy)
+    result = query_graphs({"operation":"sum_bounds", "subject":"ХН58В",
+                           "elements":["Cr", "Fe"], "sum_bound":bound}, data, list(data))
+    assert result["status"] == expected_status
+    assert expected_text in result["answer"]
+    assert result["references"][0]["title"] == "ХН58В"
+    if expected_status == "empty":
+        assert result["rows"] == [["Cr", "39 — 41 %", "39 %"], ["Fe", "≤ 0.8 %", "не задана"]]
+
+
+def test_plan_keeps_explicit_class_and_or_logic():
+    from iacpaas_mcp.knowledge import KnowledgePlan
+    from iacpaas_mcp.planner_agent import guard_plan
+
+    plan = KnowledgePlan(operation="filter", conditions=[
+        {"element":"Cr", "op":"le", "value":19}, {"element":"Ni", "op":"ge", "value":9}])
+    answer = guard_plan(plan, "В классе сплавов на основе железа найди Cr не более 19% или Ni не менее 9%. Покажи первые три.", [])
+    assert answer.class_name == "Сплавы на основе железа"
+    assert answer.condition_mode == "any"
+    assert answer.limit == 3
+
+
+def test_composition_is_not_evidence_of_a_completed_sum():
+    from iacpaas_mcp.request_scope import request_coverage
+
+    question = "Просуммируй минимальные значения хрома и железа в сплаве ХН58В"
+    coverage = request_coverage(question, [{"tool":"query_knowledge", "data":{
+        "status":"ok", "plan":{"operation":"composition"}}}])
+    assert coverage["evaluated"]
+    assert coverage["parts"][0]["status"] == "missing"
+
+
+@pytest.mark.parametrize("bound,amount,expected,status", [
+    ("upper", 3, "15", "ok"), ("lower", 2, "7", "ok"), ("upper", 4, None, "empty"),
+])
+def test_sum_rank_uses_only_top_requested_bounds(bound, amount, expected, status):
+    data = graphs()
+    result = query_graphs({"operation":"sum_rank", "element":"Cr", "bound":bound, "limit":amount},
+                          data, list(data))
+    assert result["status"] == status
+    assert result.get("sum_percent_points") == expected
+    assert [row[0] for row in result["rows"]] == ["B", "C", "A"][:amount]
+    assert [ref["title"] for ref in result["references"]] == [row[0] for row in result["rows"]]
+    assert "has_more" not in result
+
+
 def test_full_ranking_before_pagination_and_exact_counts():
     result=query_graphs({"operation":"rank","element":"Cr","limit":1},graphs(),list(graphs()))
     assert result["rows"][0][0]=="B" and result["total"]==3 and result["examined"]==3

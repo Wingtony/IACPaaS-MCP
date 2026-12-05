@@ -131,6 +131,59 @@ def test_web_cloud_settings_csrf_status_and_missing_key(tmp_path,saved,monkeypat
         assert not client.get('/api/chats/'+chat['id']).json()['messages']
 
 
+def test_llama_cpp_web_profile_discovers_model_and_runs_adaptive_agent(tmp_path, saved, monkeypatch):
+    chat_calls = []
+    schema_model = "qwen4:35b-a3b"
+
+    def reply(request):
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": []})
+        assert request.url.host == "127.0.0.1" and request.url.port == 11438
+        assert "authorization" not in request.headers
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id":schema_model}]})
+        assert request.url.path == "/v1/chat/completions"
+        payload = json.loads(request.content)
+        assert payload["model"] == schema_model
+        assert payload["response_format"]["type"] == "json_schema"
+        assert payload["chat_template_kwargs"]["enable_thinking"] is False
+        chat_calls.append(payload)
+        decision = {"action":"call","call":{"tool":"query_knowledge","arguments":{"plan":{"operation":"resources"}}},
+                    "evidence_ids":[],"question":"","sufficient":False,"assessment":"","answer":""}
+        if len(chat_calls) == 2:
+            decision.update(action="finish",call=None,evidence_ids=["S1"],sufficient=True)
+        return httpx.Response(200,json={"choices":[{"finish_reason":"stop","message":{"content":json.dumps(decision)}}],
+                                        "usage":{"prompt_tokens":12,"completion_tokens":9}})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(llm.httpx,"AsyncClient",lambda **kw:original(transport=httpx.MockTransport(reply),**kw))
+    monkeypatch.setattr("iacpaas_mcp.web.LOGS", tmp_path)
+    llm.save_settings({"provider":"openai","model":"test-cloud","api_key":KEY})
+    llm.save_settings({"provider":"ollama","model":"qwen-agent","ollama_url":"http://127.0.0.1:11435"})
+    with TestClient(create_app(tmp_path/"web.sqlite3", server=build_server(backend=MockBackend())),
+                    base_url="http://127.0.0.1") as client:
+        headers = {"X-CSRF-Token":client.get("/api/status").json()["csrf"]}
+        settings = {"provider":"llama_cpp","model":schema_model,"llama_cpp_url":"http://127.0.0.1:11438"}
+        result = client.post("/api/llm",headers=headers,json=settings)
+        assert result.status_code == 200 and result.json()["ollama_url"].endswith(":11435")
+        assert KEY not in result.text
+        status = client.get("/api/status").json()
+        assert status["model_available"] and status["online"] and not status["cloud"]
+        assert client.post("/api/llm/check",headers=headers,json={}).json()["available"]
+        chat = client.post("/api/chats",headers=headers,json={}).json()
+        run = client.post("/api/chat",headers=headers,json={"chat_id":chat["id"],"message":"Какие базы доступны?"}).json()
+        for _ in range(100):
+            if client.get("/api/runs/"+run["run_id"]).json()["done"]:
+                break
+            time.sleep(.01)
+        answer = client.get("/api/chats/"+chat["id"]).json()["messages"][-1]
+        assert answer["provider"] == "llama_cpp" and answer["status"] == "done"
+        assert len(chat_calls) == 2 and answer["metrics"]["tokens_out"] == 18
+
+    assert llm.get_config(provider="openai").api_key == KEY
+    assert llm.get_config(provider="ollama").endpoint.endswith(":11435")
+
+
 def test_cloud_start_never_starts_or_prewarms_ollama(monkeypatch):
     from iacpaas_mcp import lifecycle
     monkeypatch.setattr(lifecycle,"get_config",lambda:llm.ModelConfig('openai','gpt-4.1-mini',KEY))
@@ -146,7 +199,7 @@ def test_web_cloud_answer_records_actual_model_without_exposing_key(tmp_path,sav
             return httpx.Response(200,json={"models":[]})
         seen.append(request)
         assert request.url.host == 'api.openai.com'
-        decision={'action':'call','call':{'tool':'query_knowledge','arguments':{'plan':{'operation':'resources'}}},'evidence_ids':[],'question':'','sufficient':False,'assessment':'Нужен список баз'} if len(seen)==1 else {'action':'finish','call':None,'evidence_ids':['S1'],'question':'','sufficient':True,'assessment':'Получен список баз'}
+        decision={'action':'call','call':{'tool':'query_knowledge','arguments':{'plan':{'operation':'resources'}}},'evidence_ids':[],'question':'','sufficient':False,'assessment':'Нужен список баз','answer':''} if len(seen)==1 else {'action':'finish','call':None,'evidence_ids':['S1'],'question':'','sufficient':True,'assessment':'Получен список баз','answer':''}
         plan=json.dumps(decision)
         return httpx.Response(200,json={"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":plan}]}]})
     original=httpx.AsyncClient
