@@ -18,12 +18,12 @@ PATH='Учебные/База наблюдений'
 
 def call(tool, **args):
     return {'action':'call','call':{'tool':tool,'arguments':args},'evidence_ids':[],
-            'question':'','sufficient':False,'assessment':'Нужно получить данные'}
+            'question':'','sufficient':False,'assessment':'Нужно получить данные','answer':''}
 
 
-def finish(*ids, sufficient=True):
+def finish(*ids, sufficient=True, answer=""):
     return {'action':'finish','call':None,'evidence_ids':list(ids),'question':'',
-            'sufficient':sufficient,'assessment':'Проверены запрошенные части вопроса'}
+            'sufficient':sufficient,'assessment':'Проверены запрошенные части вопроса','answer':answer}
 
 
 @pytest.fixture
@@ -77,6 +77,126 @@ def test_capabilities_are_answered_from_actual_tools_without_model(harness):
     answer,events,requests,_=harness([],question='Что ты можешь сделать?')
     assert not requests and 'Могу исследовать' in answer and 'ресурсов: **1**' in answer
     assert next(e for e in events if e['event']=='verification')['status']=='capabilities'
+
+
+def test_sum_question_with_missing_iron_minimum_runs_through_mcp(harness):
+    path = 'Загрузки/Справочник по материалам'
+    backend = MockBackend()
+    def value(number):
+        return {'meta':'Числовое значение','value':number}
+    def component(symbol, constraint):
+        return {'meta':'Компонент', 'successors':[
+            {'name':symbol, 'meta':'Химический элемент',
+             'successors':[{'meta':'%', 'value':'%'}, constraint]}]}
+    cr = component('Cr', {'name':'Числовой интервал', 'successors':[
+        {'name':'Нижняя граница', 'successors':[value(39)]},
+        {'name':'Верхняя граница', 'successors':[value(41)]}]})
+    fe = component('Fe', {'name':'Не более', 'successors':[value(0.8)]})
+    backend.resources = {path:{'name':'Справочник по материалам', 'successors':[
+        {'name':'ХН58В', 'meta':'Материал', 'successors':[
+            {'name':'Элементный состав', 'meta':'Элементный состав', 'successors':[cr, fe]}]}]}}
+    answer, events, requests, _ = harness([call('query_knowledge', plan={
+        'operation':'sum_bounds', 'subject':'ХН58В', 'elements':['Cr','Fe'], 'sum_bound':'lower'
+    }), finish('S1', sufficient=False)], backend=backend, question='Просуммируй минимальные значения хрома и железа в сплаве ХН58В')
+    assert len(requests) == 2
+    assert 'вычислить нельзя' in answer and '39 %' in answer and 'не задана' in answer
+    assert '39.8' not in answer and 'Поиск неполный' not in answer
+    report = next(e for e in events if e['event']=='verification')
+    assert report['query_plan']['operation']=='sum_bounds'
+    assert report['data_verified'] and not report['complete']
+    assert report['request_coverage']['parts'][0]['status']=='unavailable'
+
+
+@pytest.mark.parametrize("mode", ["adaptive", "knowledge"])
+@pytest.mark.parametrize("question,params,expected", [
+    ("Суммируй топ 2 содержания Cr по верхней границе", {"aggregation_scope":"top","limit":2}, "12"),
+    ("Суммируй все содержания Cr по верхней границе", {"aggregation_scope":"all","limit":1}, "15"),
+    ("Сложи верхние границы Cr по всем материалам", {"limit":1}, "15"),
+    ("Если сложить максимумы хрома по всему справочнику, что выйдет?", {"limit":1}, "15"),
+])
+def test_model_plans_chromium_sum_and_mcp_replays_it(harness, mode, question, params, expected):
+    from test_knowledge import graphs
+
+    backend = MockBackend()
+    backend.resources = graphs()
+    plan = {"operation":"sum_rank", "element":"Cr", "bound":"upper", **params}
+    decisions = [call('query_knowledge', plan=plan), finish('S1')] if mode == "adaptive" else [plan]
+    answer, events, requests, _ = harness(decisions, backend=backend, mode=mode, question=question)
+    assert len(requests) == (2 if mode == "adaptive" else 1)
+    tools = [event for event in events if event["event"] == "tool"]
+    assert [event["name"] for event in tools] == ["query_knowledge"]
+    assert tools[0]["result"]["sum_percent_points"] == expected
+    assert len(tools[0]["result"]["rows"]) == params["limit"]
+    report = next(event for event in events if event["event"] == "verification")
+    assert report["query_plan"]["operation"] == "sum_rank"
+    assert report["complete"] and report["data_verified"]
+    assert report["request_coverage"]["parts"][0]["status"] == "answered"
+    assert f"**{expected} п. п.**" in answer
+
+
+def test_model_replans_if_it_confuses_all_materials_with_a_single_alloy(harness):
+    from test_knowledge import graphs
+
+    backend = MockBackend()
+    backend.resources = graphs()
+    answer, events, requests, _ = harness([
+        call('query_knowledge', plan={'operation':'sum_bounds','subject':'A','elements':['Cr','Ni'],'sum_bound':'upper'}),
+        call('query_knowledge', plan={'operation':'sum_rank','element':'Cr','bound':'upper','aggregation_scope':'all'}),
+        finish('S1', answer='Сумма охватывает все марки с числовой верхней границей [S1].')
+    ], backend=backend, question='Суммируй все содержания Cr по верхней границе')
+    assert len(requests) == 3
+    assert any(event['event']=='replanning' and 'aggregation_scope="all"' in event['message'] for event in events)
+    assert '**15 п. п.**' in answer
+
+
+def test_ranking_not_converted_to_aggregate_when_model_selects_similar_operation(harness):
+    from test_knowledge import graphs
+
+    backend = MockBackend()
+    backend.resources = graphs()
+    ranking = {'element':'Cr','bound':'upper','order':'desc','limit':3}
+    answer, events, requests, _ = harness([
+        call('query_knowledge', plan={'operation':'sum_rank', **ranking}),
+        call('query_knowledge', plan={'operation':'rank', **ranking}),
+        finish('S1'),
+    ], backend=backend, question='Покажи 3 материала с наибольшей верхней границей содержания Cr в процентах.')
+    assert len(requests) == 3 and 'Рейтинг' in answer
+    assert any(e['event']=='replanning' and 'operation=rank' in e['message'] for e in events)
+    report = next(e for e in events if e['event']=='verification')
+    assert report['query_plan']['operation']=='rank' and report['data_verified']
+
+
+def test_model_can_paraphrase_verified_facts_with_citations(harness):
+    answer, events, _, _ = harness([
+        call('count_graph', path=PATH),
+        finish('S1', answer='Всего в графе восемь вершин и одна ссылка [S1].'),
+    ])
+    report = next(e for e in events if e['event'] == 'verification')
+    assert report['explanation_sources'] == ['S1'] and report['data_verified']
+    assert '**Пояснение модели**' in answer and 'восемь вершин' in answer
+    assert '**Сверенные результаты MCP**' in answer and 'Вершины: **8**' in answer
+
+
+def test_model_must_cite_selected_evidence_for_factual_prose(harness):
+    answer, events, _, _ = harness([
+        call('count_graph', path=PATH),
+        finish('S1', answer='В графе сто вершин [S99].'),
+        finish('S1', answer='Есть сто циклов.'),
+        finish('S1', answer='В графе восемь вершин [S1].'),
+    ])
+    assert 'сто вершин' not in answer and 'сто циклов' not in answer and 'восемь вершин' in answer
+    assert any(e['event']=='replanning' and 'ссылки вида' in e['message'] for e in events)
+
+
+def test_model_can_respond_about_conversation_without_new_tool_calls(harness):
+    answer, events, requests, _ = harness([{
+        'action':'respond','call':None,'evidence_ids':[],'question':'','sufficient':True,
+        'assessment':'Вопрос о диалоге','answer':'Мы обсуждали историю запросов.',
+    }], question='О чём мы только что говорили?', history=[{'role':'user','content':'Поговорим об истории запросов.'}])
+    assert len(requests) == 1 and not any(e['event']=='tool' for e in events)
+    report = next(e for e in events if e['event']=='verification')
+    assert report['status']=='dialogue' and not report['data_verified']
+    assert answer == 'Мы обсуждали историю запросов.'
 
 
 def test_thirty_steps_do_not_repeat_successful_read_and_keep_verified_result(harness):
@@ -154,17 +274,21 @@ def test_compound_structure_and_count_need_both_tools(harness):
     assert report['complete'] and len(report['request_coverage']['parts'])==2
 
 
-def test_known_object_followup_refreshes_data_without_model_reusing_old_text(harness):
-    answer,events,requests,_=harness([],backend=overview_backend(),question='А какие связанные вещества нашлись?',
+def test_model_resolves_known_object_followup_and_reads_current_data(harness):
+    answer,events,requests,_=harness([
+        call('query_knowledge',plan={'operation':'overview','subject':'Fe','overview_sections':['substances']}),
+        finish('S1', answer='В базе с железом связан оксид [S1].'),
+    ], backend=overview_backend(), question='А какие связанные вещества нашлись?',
         history=[{'role':'assistant','content':'Старая карточка Fe','query_plan':{'operation':'element','subject':'Fe'}}])
-    assert not requests and 'Оксид' in answer and 'Карточка объекта' not in answer
+    assert len(requests) == 2 and 'Оксид' in answer and 'Карточка объекта' not in answer
+    assert 'В базе с железом связан оксид [S1].' in answer
     assert 'Связанные материалы' not in answer
     report=next(e for e in events if e['event']=='verification')
     assert report['complete'] and report['data_verified']
 
 
 def test_model_cannot_request_generic_clarification_before_searching_explicit_element(harness):
-    clarify={'action':'clarify','call':None,'evidence_ids':[],'question':'Что именно вас интересует?','sufficient':False,'assessment':'Нужно уточнение'}
+    clarify={'action':'clarify','call':None,'evidence_ids':[],'question':'Что именно вас интересует?','sufficient':False,'assessment':'Нужно уточнение','answer':''}
     answer,events,_,_=harness([clarify,call('query_knowledge',plan={'operation':'element','subject':'Fe'}),finish('S1')],
         backend=overview_backend(),question='Расскажи о Fe')
     assert 'Оксид' in answer and any(e['event']=='replanning' for e in events)
@@ -224,7 +348,7 @@ def test_step_limit_returns_explicitly_incomplete_facts(harness):
 
 
 def test_clarification_is_not_labelled_as_verified(harness):
-    decision={'action':'clarify','call':None,'evidence_ids':[],'question':'Какую марку вы хотите сравнить?', 'sufficient':False,'assessment':'Не указана марка'}
+    decision={'action':'clarify','call':None,'evidence_ids':[],'question':'Какую марку вы хотите сравнить?', 'sufficient':False,'assessment':'Не указана марка','answer':''}
     answer,events,_,_=harness([decision])
     assert answer==decision['question']
     assert next(e for e in events if e['event']=='verification')['status']=='needs_clarification'

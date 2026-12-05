@@ -2,6 +2,29 @@
 import re
 
 
+def sum_request(question):
+    text = question.casefold().replace('ё', 'е')
+    return bool(re.search(r'\b(?:(?:про)?суммиру\w*|слож(?:и|ить|ен)\w*|сумм[ауыеой]+|складыва\w*|в\s+сумме|суммарн\w*)\b', text))
+
+
+def requested_material_sum_scope(question):
+    """Recognize explicit scope constraints without constructing a plan."""
+    text = question.casefold().replace('ё', 'е')
+    if re.search(r'\bтоп(?=[\W\d]|$)|\b(?:первых|первые|наибольших|наименьших)\s+\d+', text):
+        return "top"
+    if re.search(r'\b(?:все\s+(?:содержани|материал|сплав|марк|значени)|'
+                 r'всех\s+(?:материал|сплав|марк)|всему?\s+(?:материал|сплав|марк|значени|справочник)|всей\s+баз|(?:баз\w*|справочник\w*)\s+целиком)', text):
+        return "all"
+    return None
+
+
+def requested_sum_bound(question):
+    text = question.casefold()
+    lower = bool(re.search(r'минимальн|минимум|нижн|\bmin\b', text))
+    upper = bool(re.search(r'максимальн|максимум|верхн|\bmax\b', text))
+    return ('lower' if lower else 'upper') if lower != upper else None
+
+
 def capabilities_request(question):
     text=question.casefold().replace('ё','е').strip(' ?!.')
     return bool(re.fullmatch(r'(?:привет|здравствуй(?:те)?|что\s+(?:ты|вы)\s+(?:вообще\s+)?(?:можешь|можете|умеешь|умеете)(?:\s+(?:сделать|делать))?|(?:какие|покажи)\s+(?:у\s+тебя\s+)?возможности|чем\s+(?:ты\s+)?(?:можешь\s+)?(?:мне\s+)?помочь|как\s+(?:тобой|вами)\s+пользоваться|помощь|help)',text))
@@ -40,14 +63,17 @@ def wants_overview(question):
 def required_parts(question):
     text=question.casefold().replace('ё','е')
     parts=[]
+    if sum_request(question):
+        parts.append(('bound_sum','Сумма запрошенных границ содержания'))
     if wants_overview(question):
         parts.extend([('entity','Сведения об объекте'),('relations','Связанные объекты в выбранных базах')])
     else:
-        if re.search(r'состав',text):parts.append(('composition','Состав'))
+        if re.search(r'состав',text) and (not sum_request(question) or re.search(r'(?:покажи|выведи|приведи)\w*\s+(?:химический\s+)?состав', text)):
+            parts.append(('composition','Состав'))
         if re.search(r'свойств|характеристик',text):parts.append(('properties','Свойства и характеристики'))
         if re.search(r'структур|онтологи|подграф',text):parts.append(('structure','Структура'))
         if re.search(r'(?:сколько|посчитай|подсчитай).*(?:вершин|дуг|ссылок)',text):parts.append(('graph_count','Размер графа'))
-    return parts if len(parts)>1 or (parts and parts[0][0]=='graph_count') else []
+    return parts if len(parts)>1 or (parts and parts[0][0] in {'graph_count','bound_sum'}) else []
 
 
 def overview_sections(question):
@@ -74,6 +100,12 @@ def request_coverage(question, records):
         plan=data.get('plan')
         operation=plan.get('operation') if isinstance(plan,dict) else None
         if tool=='query_knowledge':
+            if operation in {'sum_bounds', 'sum_rank'}:
+                if data.get('status')=='ok' and data.get('complete',True):
+                    answered.add('bound_sum')
+                    details.pop('bound_sum', None)
+                elif 'bound_sum' not in answered and data.get('status')=='empty' and (data.get('rows') or operation=='sum_rank'):
+                    details['bound_sum']='unavailable'
             if data.get('status')!='ok':continue
             if operation=='overview':
                 for part in data.get('sections',[]):

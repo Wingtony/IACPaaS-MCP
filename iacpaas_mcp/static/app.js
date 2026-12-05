@@ -90,19 +90,32 @@ function stepsHTML(steps, busy = false) {
     return `<details class="tool-step"><summary><span class="tool-name">${escapeHTML(step.name)}</span><span class="tool-time">${result ? `${step.seconds ?? 0} с` : 'выполняется'}</span><span class="tool-badge ${error ? 'error' : ''}">${error ? 'ошибка' : result ? 'MCP' : '…'}</span></summary><pre>${escapeHTML(JSON.stringify({arguments:step.arguments, ...(result ? {result} : {})},null,2))}</pre></details>`;
   }).join('')}</details>`;
 }
-function planHTML(report){if(!report?.query_plan)return '';const p=report.query_plan;const names={resources:'Список ресурсов',structure:'Структура баз',materials:'Марки и количество',composition:'Химический состав',element:'Химический элемент',property:'Описание свойства',term:'Карточка термина',rank:'Рейтинг материалов',filter:'Отбор материалов',compare:'Сравнение состава',clarify:'Нужно уточнение'};const detail=[p.subject,p.class_name,p.element].filter(Boolean).join(' · ');return `<div class="interpreted-query">${escapeHTML(names[p.operation]||p.operation)}${detail ? ' · '+escapeHTML(detail):''}</div>`;}
+function planHTML(report){if(!report?.query_plan)return '';const p=report.query_plan;const names={resources:'Список ресурсов',structure:'Структура баз',materials:'Марки и количество',composition:'Химический состав',element:'Химический элемент',property:'Описание свойства',term:'Карточка термина',rank:'Рейтинг материалов',filter:'Отбор материалов',compare:'Сравнение состава',sum_bounds:'Сумма границ состава',sum_rank:'Сумма по выборке материалов',clarify:'Нужно уточнение'};const detail=[p.subject,p.class_name,p.element,p.operation==='sum_bounds'?p.elements?.join(' + '):''].filter(Boolean).join(' · ');return `<div class="interpreted-query">${escapeHTML(names[p.operation]||p.operation)}${detail ? ' · '+escapeHTML(detail):''}</div>`;}
 function assistantHeading(model = config.model) { return '<div class="assistant-heading"><img src="/static/logo.svg" alt="">IACPaaS<span><small>'+escapeHTML(model || 'QWEN')+'</small></span></div>'; }
+function answerHTML(text, report, error = false) {
+  const explanation = report?.model_explanation;
+  if (!error && explanation) {
+    const heading = report.data_verified ? 'Сверенные результаты MCP' : 'Результаты MCP';
+    const prefix = `**Пояснение модели**\n\n${explanation}\n\n**${heading}**\n\n`;
+    if (text.startsWith(prefix)) {
+      return `<div class="answer"><section aria-label="Пояснение модели"><p><strong>Пояснение модели</strong></p>${markdown(explanation)}</section><hr><section aria-label="${heading}"><p><strong>${heading}</strong></p>${markdown(text.slice(prefix.length))}</section></div>`;
+    }
+  }
+  return `<div class="${error ? 'error-message' : 'answer'}">${markdown(text)}</div>`;
+}
 function verificationHTML(report) {
   if(report?.status==='verified_result' && report.rows===0 && report.query_plan?.operation!=='overview') report={...report,status:'empty_result'};
   if (!report?.status) report={status:'not_verified',scope:'',notice:'Для этого исторического ответа проверка не выполнялась. Повторите вопрос, чтобы получить ссылки на снимок базы.'};
   const checked = ['verified_fields','verified_result'].includes(report.status) && report.data_verified!==false;
-  const statusLabel={capabilities:'Справка о возможностях',verified_result:'Результат получен; сверка со снимками не применима',blocked:'Ответ не прошёл проверку',needs_clarification:'Запрос требует уточнения',empty_result:'Совпадений нет — проверьте условия',incomplete_result:'Результат неполный: часть баз недоступна',incomplete:report.data_verified?'Данные сверены; вопрос выполнен частично':'Полнота ответа не подтверждена'}[report.status] || 'Нет проверенных фактов базы';
+  const statusLabel={dialogue:'Ответ без нового запроса к базе',capabilities:'Справка о возможностях',verified_result:'Результат получен; сверка со снимками не применима',blocked:'Ответ не прошёл проверку',needs_clarification:'Запрос требует уточнения',empty_result:'Совпадений нет — проверьте условия',incomplete_result:'Результат неполный: часть баз недоступна',incomplete:report.data_verified?'Данные сверены; вопрос выполнен частично':'Полнота ответа не подтверждена'}[report.status] || 'Нет проверенных фактов базы';
   const sources = report.sources || [];
-  const coverageSummary=(sources.length||report.request_coverage)?`<div class="coverage-summary"><span><strong>Данные:</strong> ${checked||report.data_verified?'сверены с источниками':'сверка со снимками не подтверждена'}</span><span><strong>Части вопроса:</strong> ${report.request_coverage?.missing?.length?'остались невыполненные':report.request_coverage?.evaluated?'проверены приложением':'отдельно не проверялись'}</span></div>`:'';
+  const unavailableSum=report.request_coverage?.parts?.some(p=>p.id==='bound_sum'&&p.status==='unavailable');
+  const coverageSummary=(sources.length||report.request_coverage)?`<div class="coverage-summary"><span><strong>Данные:</strong> ${checked||report.data_verified?'сверены с источниками':'сверка со снимками не подтверждена'}</span><span><strong>Части вопроса:</strong> ${unavailableSum?'для суммы недостаточно данных':report.request_coverage?.missing?.length?'остались невыполненные':report.request_coverage?.evaluated?'проверены приложением':'отдельно не проверялись'}</span></div>`:'';
   const snapshots = sources.flatMap(source=>source.exports||[]);
   const partLabels={answered:'проверено',no_matches:'поиск выполнен, совпадений нет',missing:'не проверено',unavailable:'недоступно'};
   const taskProof=report.request_coverage?`<div class="source-proof"><strong>Выполнение частей вопроса</strong>${report.request_coverage.parts.length?report.request_coverage.parts.map(p=>`<p>${escapeHTML(p.label)}: ${escapeHTML(partLabels[p.status]||p.status)}</p>`).join(''):'<p>Отдельный контроль частей для этого вопроса не задан; достаточность оценила модель.</p>'}<p>Сверка значений с базой и полнота ответа — разные проверки.</p></div>`:'';
-  const extraProof = taskProof + (snapshots.length ? `<div class="search-coverage"><strong>Экспорты проверенных баз</strong>${snapshots.map(source=>/^[a-f0-9]{64}$/.test(source.export_sha256||'') ? `<a href="/api/exports/${source.export_sha256}" download>${escapeHTML(source.path)} · ${escapeHTML(new Date(source.retrieved_at).toLocaleString('ru'))}</a>`:'').join('')}</div>` : '');
+  const proseNote = report.explanation_sources?.length ? '<div class="source-proof"><p>Ссылки пояснения проверены. Смысл формулировок можно проверить отдельно.</p></div>' : '';
+  const extraProof = proseNote + taskProof + (snapshots.length ? `<div class="search-coverage"><strong>Экспорты проверенных баз</strong>${snapshots.map(source=>/^[a-f0-9]{64}$/.test(source.export_sha256||'') ? `<a href="/api/exports/${source.export_sha256}" download>${escapeHTML(source.path)} · ${escapeHTML(new Date(source.retrieved_at).toLocaleString('ru'))}</a>`:'').join('')}</div>` : '');
   return coverageSummary + `<details class="verification ${checked ? 'checked' : 'unverified'}"><summary>${icon(checked ? 'check' : 'info')}<span>${checked ? (report.status === 'verified_result' ? 'Данные и расчёты сверены со снимками' : 'Поля сверены со снимком') : statusLabel}</span><span>${checked ? (report.status === 'verified_result' ? (Number.isInteger(report.rows)?'Строк: '+report.rows:'Источников: '+sources.length) : 'Поля: '+report.claims.length) : ''}</span></summary><div class="verification-body">${report.query_plan ? `<div class="query-plan"><strong>Как понят вопрос</strong><pre>${escapeHTML(JSON.stringify(report.query_plan,null,2))}</pre><small>Если выбран неверный объект или условие, отредактируйте вопрос.</small></div>` : ''}<p><strong>Область запроса:</strong> ${escapeHTML(report.scope || 'Все подключённые базы')}</p><p>${escapeHTML(report.notice || '')}</p>${report.assessment ? `<p><strong>Оценка достаточности агентом:</strong> ${escapeHTML(report.assessment)}</p>` : ''}${sources.map(source => `<div class="source-proof"><strong>${escapeHTML(source.id)} · ${escapeHTML(source.tool)}</strong><pre>${escapeHTML(JSON.stringify(source.arguments,null,2))}</pre><small>Получено: ${escapeHTML(new Date(source.retrieved_at).toLocaleString('ru'))}<br>SHA-256 результата: ${escapeHTML(source.sha256)}</small>${source.export?.export_sha256 && /^[a-f0-9]{64}$/.test(source.export.export_sha256) ? `<a href="/api/exports/${source.export.export_sha256}" download>Скачать исходный снимок экспорта</a>` : ''}</div>`).join('')}${extraProof}</div></details>`;
 }
 function renderMessages() {
@@ -114,9 +127,9 @@ function renderMessages() {
       edit.onclick=async()=>{try{const text=message.content;const branch=await api('/api/chats/'+current.id+'/branch',{method:'POST',body:JSON.stringify({index:messageIndex})});await selectChat(branch.id);$('question').value=text;$('question').style.height='auto';$('question').focus();setState('Агент готов к работе');await refreshHistory();toast('Создана ветка. Исправьте вопрос и отправьте.');}catch(error){toast(error.message)}};
       article.append(edit); }
     else {
-      article.innerHTML = assistantHeading(message.model) + planHTML(message.verification) + stepsHTML(message.steps || []) + `<div class="${message.status === 'error' ? 'error-message' : 'answer'}">${markdown(message.content)}</div>` + verificationHTML(message.verification);
+      article.innerHTML = assistantHeading(message.model) + planHTML(message.verification) + stepsHTML(message.steps || []) + answerHTML(message.content, message.verification, message.status === 'error') + verificationHTML(message.verification);
       const footer = document.createElement('div'); footer.className = 'message-footer';
-      const tokens = message.metrics?.tokens_out; footer.innerHTML = `<span>${message.seconds ?? 0} с</span>${tokens ? `<span>${tokens.toLocaleString('ru')} ${message.verification?.query_plan ? 'токенов плана' : 'токенов ответа'}</span>` : ''}<span>Вызовы MCP: ${(message.steps || []).length}</span>${message.context?.compressed ? `<span>Контекст сжат: ≈${message.context.before_estimate} → ≈${message.context.after_estimate}</span>` : ''}`;
+      const tokens = message.metrics?.tokens_out; footer.innerHTML = `<span>${message.seconds ?? 0} с</span>${tokens ? `<span>${tokens.toLocaleString('ru')} ${message.verification?.explanation_sources ? 'токенов модели' : message.verification?.query_plan ? 'токенов плана' : 'токенов ответа'}</span>` : ''}<span>Вызовы MCP: ${(message.steps || []).length}</span>${message.context?.compressed ? `<span>Контекст сжат: ≈${message.context.before_estimate} → ≈${message.context.after_estimate}</span>` : ''}`;
       const copy = document.createElement('button'); copy.className = 'copy-button'; copy.innerHTML = icon('copy') + 'Копировать'; copy.onclick = () => navigator.clipboard.writeText(message.content).then(() => toast('Ответ скопирован')).catch(() => toast('Не удалось скопировать ответ'));
       footer.append(copy);
       const pageResult=[...(message.steps || [])].reverse().find(s=>s.name==='query_knowledge' && !s.is_error)?.result;
@@ -184,7 +197,7 @@ function connectRun(id) {
     if (event.event === 'context') { $('context-indicator').textContent=event.compressed ? `Сжато: ≈${event.before_estimate} → ≈${event.after_estimate}` : `Контекст: ≈${event.after_estimate} / ${event.budget}${event.context_length ? ' · окно '+Math.round(event.context_length/1024)+'K' : ''}`; }
     if (event.event === 'verification') { pending.verification=event; }
     if (event.event === 'approval_expired') { toast('Время подтверждения истекло. Изменение отменено.'); renderPending('Изменение отменено'); }
-    if (event.event === 'answer') { pending.element.innerHTML = assistantHeading() + planHTML(pending.verification) + stepsHTML(pending.steps) + `<div class="answer">${markdown(event.answer)}</div>` + verificationHTML(pending.verification); follow(); }
+    if (event.event === 'answer') { pending.element.innerHTML = assistantHeading() + planHTML(pending.verification) + stepsHTML(pending.steps) + answerHTML(event.answer, pending.verification) + verificationHTML(pending.verification); follow(); }
     if (event.event === 'done') {
       stream.close(); stream = null; runId = null; pending = null;
       current = await api('/api/chats/'+current.id); renderMessages(); setState('Агент готов к работе'); await refreshHistory(); follow();
@@ -271,8 +284,8 @@ async function openAccountSettings(){
 async function refreshStatus(){
   config=await api('/api/status');csrf=config.csrf;
   if(!current && !runId && config.context_length)$('context-indicator').textContent=`Контекст: ${config.context_length/1024}K · бюджет ≈${config.context_budget}`;
-  $('model-name').textContent=config.model;document.getElementById('model-location').textContent=config.cloud?'Облачный API':'Ваш сервер Ollama';$('composer-model').textContent=config.model+(config.cloud?' · облако':' · Ollama');
-  $('stop-app').disabled=!!config.docker;$('stop-app').title=config.docker?'Остановка контейнера: docker compose stop atlas. Ollama управляется отдельно.':'Остановить приложение';
+  $('model-name').textContent=config.model;document.getElementById('model-location').textContent=config.cloud?'Облачный API':config.provider==='llama_cpp'?'Ваш сервер llama.cpp':'Ваш сервер Ollama';$('composer-model').textContent=config.model+(config.cloud?' · облако':config.provider==='llama_cpp'?' · llama.cpp':' · Ollama');
+  $('stop-app').disabled=!!config.docker;$('stop-app').title=config.docker?'Остановка контейнера: docker compose stop atlas. Сервер модели управляется отдельно.':'Остановить приложение';
   $('model-dot').classList.toggle('offline',!config.model_available);
   const mock=config.backend==='mock';
   $('workspace-name').textContent=mock?'Учебное пространство':'Фонд IACPaaS';$('workspace-description').textContent=mock?'Демонстрационные данные':'Ресурсы из конфигурации';
@@ -291,7 +304,7 @@ $('chat-tab').onclick=()=>showPage('chat');$('data-tab').onclick=()=>showPage('d
 $('sidebar-toggle').onclick=()=>{if(innerWidth<=760)document.body.classList.toggle('mobile-open');else document.body.classList.toggle('sidebar-collapsed');};
 $('sidebar-overlay').onclick=closeSidebar;
 $('theme-toggle').onclick=()=>theme(document.documentElement.dataset.theme==='dark'?'light':'dark');
-$('about').onclick=()=>{const values=[['Модель',config.model||'—'],['Среда',config.cloud?config.provider+' · облачный API':'Локальная Ollama'],['Окно приложения',config.context_length||'—'],['Бюджет входа',config.context_budget||'—'],['Лимит генерации',config.output_limit||'—'],['Данные',config.backend==='mock'?'Учебный граф':'IACPaaS REST'],['MCP-инструменты',config.tools||'—'],['Запись',config.write_enabled?'С подтверждением':'Отключена'],['История','На этом компьютере']];$('about-details').innerHTML=values.map(([key,value])=>`<dt>${key}</dt><dd>${escapeHTML(value)}</dd>`).join('');$('about-dialog').showModal();};
+$('about').onclick=()=>{const values=[['Модель',config.model||'—'],['Среда',config.cloud?config.provider+' · облачный API':config.provider==='llama_cpp'?'Локальный llama.cpp':'Локальная Ollama'],['Окно приложения',config.context_length||'—'],['Бюджет входа',config.context_budget||'—'],['Лимит генерации',config.output_limit||'—'],['Данные',config.backend==='mock'?'Учебный граф':'IACPaaS REST'],['MCP-инструменты',config.tools||'—'],['Запись',config.write_enabled?'С подтверждением':'Отключена'],['История','На этом компьютере']];$('about-details').innerHTML=values.map(([key,value])=>`<dt>${key}</dt><dd>${escapeHTML(value)}</dd>`).join('');$('about-dialog').showModal();};
 document.querySelectorAll('.dialog-close').forEach(button=>button.onclick=()=>$('about-dialog').close());
 $('export').onclick=()=>{if(!current?.messages.length){toast('Сначала начните диалог');return;}const text='# '+current.title+'\n\n'+current.messages.map(message=>`## ${message.role==='user'?'Вы':'IACPaaS'}\n\n${message.content}`).join('\n\n');const url=URL.createObjectURL(new Blob([text],{type:'text/markdown;charset=utf-8'}));const link=document.createElement('a');link.href=url;link.download='IACPaaS-'+current.id.slice(0,8)+'.md';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 document.addEventListener('keydown',event=>{if((event.ctrlKey||event.metaKey)&&event.shiftKey&&event.key.toLowerCase()==='o'){event.preventDefault();resetChat();}if(event.key==='/'&&!['INPUT','TEXTAREA'].includes(document.activeElement.tagName)){event.preventDefault();$('search').focus();}});
@@ -316,13 +329,18 @@ loadQuestionBank().catch(()=>{});
 let modelSettings = null;
 function modelFields() {
   const item=modelSettings.providers.find(p=>p.id===$('llm-provider').value);
-  const local=item.id==='ollama';
+  const local=item.id==='ollama'||item.id==='llama_cpp';
   $('llm-model-list').innerHTML=item.models.map(model=>`<option value="${escapeHTML(model)}"></option>`).join('');
   $('llm-model').value=item.id===modelSettings.provider?modelSettings.model:(item.saved_model||item.models[0]);
   $('llm-key').value='';$('llm-delete-key').checked=false;$('llm-key').disabled=local;$('llm-delete-key').disabled=local;
-  $('llm-key-status').textContent=local?'Ollama работает без API-ключа.':item.key_source==='environment'?'Ключ задан переменной окружения. Она имеет приоритет; удаление здесь затронет только сохранённую копию.':item.key_saved?'Ключ сохранён на сервере. Пустое поле оставит его прежним.':'Ключ ещё не сохранён.';
+  $('llm-key-status').textContent=local?'Локальный сервер работает без API-ключа.':item.key_source==='environment'?'Ключ задан переменной окружения. Она имеет приоритет; удаление здесь затронет только сохранённую копию.':item.key_saved?'Ключ сохранён на сервере. Пустое поле оставит его прежним.':'Ключ ещё не сохранён.';
   $('llm-disclosure').hidden=local;$('llm-error').hidden=true;$('llm-test-result').textContent='';
-  $('llm-endpoint-label').hidden=!local;$('llm-endpoint').value=modelSettings.ollama_url||'';$('llm-endpoint').required=local;
+  const llama=item.id==='llama_cpp';
+  $('llm-endpoint-label').hidden=!local;
+  $('llm-endpoint-title').textContent=llama?'Адрес llama.cpp':'Адрес Ollama';
+  $('llm-endpoint').placeholder=llama?'http://127.0.0.1:11438':'http://192.168.1.50:11434';
+  $('llm-endpoint').value=(llama?modelSettings.llama_cpp_url:modelSettings.ollama_url)||'';
+  $('llm-endpoint').required=local;
   $('llm-check').disabled=item.id!==modelSettings.provider;
 }
 async function openModelSettings() {
@@ -341,7 +359,7 @@ $('model-dialog').addEventListener('close',()=>{$('llm-key').value='';});
 $('model-form').onsubmit=async event=>{
   event.preventDefault();$('llm-save').disabled=true;$('llm-error').hidden=true;
   try {
-    modelSettings=await api('/api/llm',{method:'POST',body:JSON.stringify({provider:$('llm-provider').value,model:$('llm-model').value.trim(),api_key:$('llm-key').value.trim(),delete_key:$('llm-delete-key').checked,...($('llm-provider').value==='ollama'?{ollama_url:$('llm-endpoint').value.trim()}:{})})});
+    modelSettings=await api('/api/llm',{method:'POST',body:JSON.stringify({provider:$('llm-provider').value,model:$('llm-model').value.trim(),api_key:$('llm-key').value.trim(),delete_key:$('llm-delete-key').checked,...($('llm-provider').value==='ollama'?{ollama_url:$('llm-endpoint').value.trim()}:$('llm-provider').value==='llama_cpp'?{llama_cpp_url:$('llm-endpoint').value.trim()}:{})})});
     $('llm-key').value='';modelFields();await refreshStatus();$('question').dispatchEvent(new Event('input'));toast('Модель сохранена');
   } catch(error){$('llm-error').hidden=false;$('llm-error').textContent=error.message;}
   finally{$('llm-save').disabled=false;}
@@ -349,7 +367,7 @@ $('model-form').onsubmit=async event=>{
 $('llm-check').onclick=async()=>{
   $('llm-check').disabled=true;$('llm-test-result').textContent='Проверяю сохранённую модель…';
   try {const result=await api('/api/llm/check',{method:'POST',body:'{}'});
-    if(result.local){$('llm-test-result').textContent=`Ollama доступна: ${result.endpoint}. ${result.available?'Модель найдена.':'Выбранная модель не найдена.'} Доступны: ${result.models.join(', ')||'нет установленных моделей'}`;$('llm-model-list').innerHTML=result.models.map(m=>`<option value="${escapeHTML(m)}"></option>`).join('');}
+    if(result.local){$('llm-test-result').textContent=`${result.service} отвечает по адресу ${result.endpoint}. ${result.available?'Модель найдена.':'Выбранная модель не найдена.'} Доступны: ${result.models.join(', ')||'нет установленных моделей'}`;$('llm-model-list').innerHTML=result.models.map(m=>`<option value="${escapeHTML(m)}"></option>`).join('');}
     else $('llm-test-result').textContent=`API отвечает: ${result.model}. Токены: ${result.tokens_in} вход / ${result.tokens_out} выход.`;}
   catch(error){$('llm-test-result').textContent=error.message;}
   finally{$('llm-check').disabled=false;}

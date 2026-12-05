@@ -83,7 +83,7 @@
   <form id="model-form">
     <label>Провайдер<select id="llm-provider"></select></label>
     <label>API ID модели<input id="llm-model" list="llm-model-list" maxlength="150" required autocomplete="off"><datalist id="llm-model-list"></datalist></label>
-    <label id="llm-endpoint-label">Адрес Ollama<input id="llm-endpoint" type="url" maxlength="500" placeholder="http://192.168.1.50:11434" autocomplete="off"><small>Адрес должен быть доступен серверу с Docker. localhost внутри контейнера означает сам контейнер.</small></label>
+    <label id="llm-endpoint-label"><span id="llm-endpoint-title">Адрес Ollama</span><input id="llm-endpoint" type="url" maxlength="500" placeholder="http://192.168.1.50:11434" autocomplete="off"><small>Адрес должен быть доступен серверу с Docker. localhost внутри контейнера означает сам контейнер.</small></label>
     <small>Можно выбрать пример или ввести точный ID модели из вашего аккаунта.</small>
     <label>API-ключ<input id="llm-key" type="password" autocomplete="off" maxlength="4096" placeholder="Новый ключ или оставьте сохранённый"></label>
     <small id="llm-key-status"></small>
@@ -92,7 +92,7 @@
     <p class="account-error" id="llm-error" hidden></p>
     <p id="llm-test-result" role="status"></p>
     <div class="llm-buttons"><button type="submit" class="primary" id="llm-save">Сохранить выбор</button><button type="button" id="llm-check">Проверить сохранённую модель</button></div>
-    <small>Ollama: проверка связи и список моделей без генерации. Облако: короткий платный API-запрос без данных базы.</small>
+    <small>Локальные серверы: проверка связи и список моделей без генерации. Облако: короткий платный API-запрос без данных базы.</small>
   </form>
 </dialog>
 </body></html>

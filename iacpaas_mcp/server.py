@@ -178,7 +178,9 @@ def build_server(backend=None, known_paths=None, allow_write=None, write_roots=N
         Проценты, интервалы, полные подсчёты и сортировка вычисляются кодом по всему ресурсу.
         Ответ answer уже сформирован из исходных данных: его нельзя пересчитывать или менять числа.
         Для общего рассказа, всех сведений или связанных объектов выбирайте operation overview: карточка плюс связи по всем выбранным базам. element — только краткая карточка.
-        Для composition нужна точная марка; для rank/filter — символ элемента. Онтологии не подменяют данные."""
+        Для composition нужна точная марка, для rank/filter/sum_rank — символ элемента.
+        sum_bounds складывает границы нескольких элементов одной марки. sum_rank складывает одну границу по материалам:
+        aggregation_scope=all для всей выборки, top для первых limit позиций рейтинга. Онтологии не подменяют данные."""
         paths = list(backend.resources) if isinstance(backend, MockBackend) else known
         if resource_path:
             if resource_path not in paths:

@@ -172,7 +172,7 @@ async def verify_answer(question, answer, steps, config):
         raise ValueError("Источники проверки превышают бюджет контекста. Сузьте ответ; проверка не выполнена")
     selected = ModelConfig(config.provider, os.getenv("VERIFIER_MODEL") or config.model, config.api_key, config.endpoint)
     output = min(1536, context - budget - 512)
-    if selected.cloud:
+    if selected.uses_completions:
         payload = await complete(selected, messages, schema, output)
     else:
         async with httpx.AsyncClient(timeout=110) as http:
