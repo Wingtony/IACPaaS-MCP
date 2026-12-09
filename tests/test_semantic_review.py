@@ -64,6 +64,41 @@ def test_model_receives_bounded_schema_without_evidence_copy_field(step,monkeypa
     assert report['replay'][0]['verified']
 
 
+@pytest.mark.parametrize("reason,content", [("length", "{"), ("stop", "   ")])
+def test_go_review_recovers_from_empty_or_truncated_json(step, monkeypatch, reason, content):
+    requests = []
+    original = httpx.AsyncClient
+    def reply(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        assert request.url.path == "/inference/go/openai/v1/chat/completions"
+        assert body["reasoning_effort"] == "none"
+        if len(requests) == 1:
+            choice = {"finish_reason":reason,"message":{"content":content}}
+        else:
+            report = {"claims":[{"segment_id":"A1","status":"confirmed","fact_id":"T0/nodes"}]}
+            choice = {"finish_reason":"stop","message":{"content":json.dumps(report)}}
+        return httpx.Response(200,json={"choices":[choice]})
+    monkeypatch.setattr(verifier.httpx,'AsyncClient',lambda **kw:original(transport=httpx.MockTransport(reply),**kw))
+    config = ModelConfig('opencode-go','deepseek-v4.1-flash','fake', context_length=131072)
+    report = asyncio.run(verifier.verify_answer('Сколько?','8 вершин',[step],config))
+    assert report['confirmed'] == 1 and report['replay'][0]['verified']
+    assert [body['max_tokens'] for body in requests] == [1536, 4096]
+
+
+def test_go_review_does_not_retry_an_explicit_refusal(step, monkeypatch):
+    from iacpaas_mcp.llm import CompletionError
+
+    requests = []
+    async def refuse(*args, **kwargs):
+        requests.append(args)
+        raise CompletionError('refused', 'Модель явно отклонила запрос.')
+    monkeypatch.setattr(verifier,'complete',refuse)
+    with pytest.raises(CompletionError, match='явно отклонила'):
+        asyncio.run(verifier.verify_answer('Сколько?','8 вершин',[step],ModelConfig('opencode-go','deepseek-v4.1-flash','fake')))
+    assert len(requests) == 1
+
+
 def test_failed_tools_are_never_sources(step):
     failed=copy.deepcopy(step);failed['is_error']=True
     sources,_,_=verifier.prepare_sources([failed,step])

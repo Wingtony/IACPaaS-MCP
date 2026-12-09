@@ -149,6 +149,68 @@ def test_model_replans_if_it_confuses_all_materials_with_a_single_alloy(harness)
     assert '**15 п. п.**' in answer
 
 
+def test_all_material_sum_retries_with_the_invalid_argument_path(harness):
+    from test_knowledge import graphs
+
+    backend = MockBackend()
+    backend.resources = graphs()
+    plan = {'operation':'sum_rank', 'element':'Cr', 'bound':'upper', 'limit':1}
+    answer, events, _, _ = harness([
+        call('query_knowledge', plan={**plan, 'aggregation_scope':'global'}),
+        call('query_knowledge', plan={**plan, 'aggregation_scope':'all'}),
+        finish('S1'),
+    ], backend=backend, question='Если сложить максимумы хрома по всему справочнику, что выйдет?')
+    assert any('call.arguments.plan.aggregation_scope' in e['message'] for e in events if e['event']=='replanning')
+    assert len([e for e in events if e['event']=='tool']) == 1
+    assert '**15 п. п.**' in answer
+    report = next(e for e in events if e['event']=='verification')
+    assert report['data_verified'] and report['complete']
+
+
+def test_top_elements_replay_composition_of_previous_material(harness):
+    from test_knowledge import component, graphs
+
+    backend = MockBackend()
+    backend.resources = graphs()
+    graph = next(iter(backend.resources.values()))
+    components = graph['successors'][0]['successors'][0]['successors'][0]['successors']
+    components.extend([component('Fe', 60, 70), component('Ni', 5, 11), component('Cu', 0, 0.3)])
+    question = 'Просуммируй верхние значения топ 3 элементов в этом материале'
+    answer, events, _, _ = harness([
+        call('query_knowledge', plan={'operation':'sum_bounds','subject':'A','sum_bound':'upper',
+                                      'elements':['Cu','Ni','Fe']}),
+        finish('S1'),
+    ], backend=backend, question=question,
+       history=[{'role':'assistant','content':'Состав A','query_plan':{'operation':'composition','subject':'A'}}])
+    result = next(e['result'] for e in events if e['event'] == 'tool')
+    assert [row[0] for row in result['rows']] == ['Fe','Ni','Cr']
+    assert '**84 %**' in answer
+    report = next(e for e in events if e['event'] == 'verification')
+    assert report['query_plan']['elements_top'] == 3 and report['data_verified'] and report['complete']
+
+
+def test_sum_remainder_excludes_previous_top_and_keeps_material_and_bound(harness):
+    from test_knowledge import component, graphs
+
+    backend = MockBackend()
+    backend.resources = graphs()
+    graph = next(iter(backend.resources.values()))
+    components = graph['successors'][0]['successors'][0]['successors'][0]['successors']
+    components.extend([component('Fe', 60, 70), component('Ni', 5, 11),
+                       component('Cu', 0, 0.3), component('Mn', 0, 2)])
+    history = [{'role':'assistant','content':'Топ-3 для A: Fe, Ni, Cr',
+                'query_plan':{'operation':'sum_bounds','subject':'A','sum_bound':'upper','elements_top':3}}]
+    answer, events, _, _ = harness([
+        call('query_knowledge', plan={'operation':'sum_bounds'}),
+        finish('S1'),
+    ], backend=backend, history=history, question='Просуммируй остатки, помимо топ-3')
+    report = next(e for e in events if e['event'] == 'verification')
+    result = next(e['result'] for e in events if e['event'] == 'tool')
+    assert [row[0] for row in result['rows']] == ['Mn', 'Cu']
+    assert '**2.3 %**' in answer
+    assert report['query_plan']['exclude_top_elements'] and report['data_verified'] and report['complete']
+
+
 def test_ranking_not_converted_to_aggregate_when_model_selects_similar_operation(harness):
     from test_knowledge import graphs
 
@@ -186,6 +248,22 @@ def test_model_must_cite_selected_evidence_for_factual_prose(harness):
     ])
     assert 'сто вершин' not in answer and 'сто циклов' not in answer and 'восемь вершин' in answer
     assert any(e['event']=='replanning' and 'ссылки вида' in e['message'] for e in events)
+
+
+def test_unrelated_code_request_stops_before_model_and_mcp(harness):
+    answer, events, requests, _ = harness([], question='Напиши мне на питоне код что бы выводило Hello World')
+    assert not requests and not any(e['event']=='tool' for e in events)
+    assert 'IACPaaS' in answer and 'print(' not in answer
+    assert next(e for e in events if e['event']=='verification')['status']=='out_of_scope'
+
+
+def test_model_marks_other_unrelated_requests_without_returning_generated_answer(harness):
+    decision = {'action':'out_of_scope','call':None,'evidence_ids':[],'question':'','sufficient':False,
+                'assessment':'Запрос вне темы','answer':'Лишний текст'}
+    answer, events, requests, _ = harness([decision], question='Составь рецепт сырников')
+    assert len(requests) == 1 and not any(e['event']=='tool' for e in events)
+    assert 'Лишний текст' not in answer
+    assert next(e for e in events if e['event']=='verification')['status']=='out_of_scope'
 
 
 def test_model_can_respond_about_conversation_without_new_tool_calls(harness):

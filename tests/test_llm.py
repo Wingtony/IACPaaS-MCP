@@ -35,12 +35,30 @@ def test_settings_keep_keys_per_provider_and_never_disclose_them(saved):
     assert llm.get_config(provider="deepseek").api_key == "second-test-key"
 
 
+def test_context_override_is_independent_for_each_cloud_model_and_can_be_reset(saved):
+    from iacpaas_mcp.context import context_settings
+
+    first = {"provider":"opencode-go", "model":"deepseek-v4.1-flash", "context_length":131072}
+    llm.save_settings(first)
+    assert llm.get_config().context_length == 131072
+    assert context_settings(llm.get_config().context_length) == (131072, 98304, 2048)
+    llm.save_settings({"provider":"opencode-go", "model":"qwen4-max"})
+    assert llm.get_config().context_length is None
+    assert llm.get_config(provider="ollama").context_length is None
+    assert llm.get_config(model=first["model"]).context_length == 131072
+    llm.save_settings({**first, "context_length":None})
+    assert llm.get_config().context_length is None
+
+
 @pytest.mark.parametrize("data", [
     {"provider":"evil", "model":"x"},
     {"provider":"openai", "model":"https://evil.example/?token=key"},
     {"provider":"openai", "model":"x", "api_key":"bad\nkey"},
     {"provider":"openai", "model":"x", "base_url":"https://evil.example"},
     {"provider":"openai", "model":"x", "api_key":"a", "delete_key":True},
+    {"provider":"openai", "model":"x", "context_length":True},
+    {"provider":"openai", "model":"x", "context_length":262145},
+    {"provider":"ollama", "model":"x", "context_length":65536},
 ])
 def test_reject_untrusted_endpoints_and_bad_configuration(data, saved):
     with pytest.raises(ValueError): llm.save_settings(data)
@@ -192,15 +210,31 @@ def test_cloud_start_never_starts_or_prewarms_ollama(monkeypatch):
     assert 'облачная' in lifecycle.start_app(open_browser=False)
 
 
-def test_web_cloud_answer_records_actual_model_without_exposing_key(tmp_path,saved,monkeypatch):
+@pytest.mark.parametrize("provider,model", [("openai","gpt-4.1-mini"), ("opencode-go","qwen3.8-flash")])
+def test_web_cloud_answer_records_actual_model_without_exposing_key(tmp_path,saved,monkeypatch,provider,model):
     seen=[]
     def reply(request):
         if request.url.path == '/api/tags':
             return httpx.Response(200,json={"models":[]})
         seen.append(request)
-        assert request.url.host == 'api.openai.com'
+        if provider == "opencode-go":
+            assert request.url.host == "opencode.ai"
+            assert request.url.path == "/inference/go/openai/v1/chat/completions"
+            assert request.headers["authorization"] == "Bearer " + KEY
+            assert request.headers["user-agent"] == "IACPaaS-Atlas/1.0"
+            payload = json.loads(request.content)
+            assert payload["model"] == model
+            assert payload["response_format"]["type"] == "json_object"
+            schema = json.loads(payload["messages"][0]["content"].removeprefix("Return JSON matching this schema: "))
+            case = next(case for case in schema["properties"]["call"]["anyOf"]
+                        if case.get("properties", {}).get("tool", {}).get("enum") == ["query_knowledge"])
+            assert case["properties"]["arguments"]["required"] == ["plan"]
+        else:
+            assert request.url.host == 'api.openai.com'
         decision={'action':'call','call':{'tool':'query_knowledge','arguments':{'plan':{'operation':'resources'}}},'evidence_ids':[],'question':'','sufficient':False,'assessment':'Нужен список баз','answer':''} if len(seen)==1 else {'action':'finish','call':None,'evidence_ids':['S1'],'question':'','sufficient':True,'assessment':'Получен список баз','answer':''}
         plan=json.dumps(decision)
+        if provider == "opencode-go":
+            return httpx.Response(200,json={"choices":[{"finish_reason":"stop","message":{"content":plan}}]})
         return httpx.Response(200,json={"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":plan}]}]})
     original=httpx.AsyncClient
     monkeypatch.setattr(llm.httpx,"AsyncClient",lambda **kw:original(transport=httpx.MockTransport(reply),**kw))
@@ -208,7 +242,13 @@ def test_web_cloud_answer_records_actual_model_without_exposing_key(tmp_path,sav
     monkeypatch.setattr('iacpaas_mcp.web.PROJECT',tmp_path)
     with TestClient(create_app(tmp_path/'web.sqlite3',server=build_server(backend=MockBackend())),base_url='http://127.0.0.1') as client:
         h={'X-CSRF-Token':client.get('/api/status').json()['csrf']}
-        assert client.post('/api/llm',headers=h,json={'provider':'openai','model':'gpt-4.1-mini','api_key':KEY}).status_code==200
+        settings={'provider':provider,'model':model,'api_key':KEY}
+        if provider == "opencode-go":
+            settings["context_length"] = 131072
+        assert client.post('/api/llm',headers=h,json=settings).status_code==200
+        if provider == "opencode-go":
+            status = client.get('/api/status').json()
+            assert (status["context_length"], status["context_budget"]) == (131072, 98304)
         chat=client.post('/api/chats',headers=h,json={}).json()
         run=client.post('/api/chat',headers=h,json={'chat_id':chat['id'],'message':'Какие базы доступны?'}).json()
         for _ in range(100):
@@ -216,7 +256,10 @@ def test_web_cloud_answer_records_actual_model_without_exposing_key(tmp_path,sav
             time.sleep(.01)
         result=client.get('/api/chats/'+chat['id'])
         answer=result.json()['messages'][-1]
-        assert answer['status']=='done' and answer['provider']=='openai' and answer['model']=='gpt-4.1-mini'
+        assert answer['status']=='done' and answer['provider']==provider and answer['model']==model
         assert len(seen)==2 and answer['steps'][0]['name']=='query_knowledge'
+        if provider == "opencode-go":
+            assert [request.headers["x-opencode-session"] for request in seen] == [chat["id"]] * 2
+            assert answer["context"]["budget"] == 98304 and answer["context"]["context_length"] == 131072
         assert KEY not in result.text
         assert KEY not in ''.join(p.read_text(encoding='utf-8') for p in (tmp_path/'logs').rglob('*.jsonl'))

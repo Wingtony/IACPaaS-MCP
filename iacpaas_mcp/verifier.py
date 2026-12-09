@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+from dataclasses import replace
 from typing import Literal
 
 import httpx
@@ -12,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .context import compact_schema, context_settings, estimate_tokens
 from .evidence import pointer_get, verify_derivation
 from .knowledge import verify_result
-from .llm import complete, ModelConfig
+from .llm import CompletionError, complete
 
 VERSION = 3
 
@@ -49,7 +50,8 @@ def prepare_sources(steps):
                     paths = [row[1] for row in data.get("rows", [])]
                 valid = verify_result(data, paths)
                 interpretations[identity] = data.get("plan", {})
-                allowed = {"rows", "total", "examined", "unknown", "without_element", "offset", "limit", "has_more", "next_offset", "complete"}
+                allowed = {"rows", "total", "examined", "unknown", "without_element", "offset", "limit", "has_more", "next_offset", "complete",
+                           "sum_percent_points", "aggregated"}
                 facts = {k: v for k, v in data.items() if k in allowed}
                 if data.get('plan',{}).get('operation')=='overview':
                     facts['attribute_total']=data.get('attribute_total',0)
@@ -160,20 +162,31 @@ async def verify_answer(question, answer, steps, config):
         "Не составляй пути сам и не добавляй /data: допустимы только предложенные fact_id. "
         "Каждый факт — скаляр или строка таблицы целиком. Значение поля НЕ копируй: приложение извлечёт его само. "
         "Ссылаться на текст проверяемого ответа запрещено. Интерпретация показывает условия запроса, но не является фактом базы. "
-        "Не делай выводов по памяти. Только компактный JSON по схеме.")
+        "Не делай выводов по памяти. Только компактный JSON по схеме. "
+        'Пример структуры JSON: {"claims":[{"segment_id":"A1","status":"not_in_data","fact_id":""}]}. '
+        "В примере показан формат, а статусы и ссылки выбирай по данным.")
     messages = [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(
         {"question": question, "answer_segments": segments, "interpretations": interpretations, "fact_catalog": facts}, ensure_ascii=False)}]
-    context, budget, _ = context_settings()
+    review_model = os.getenv("VERIFIER_MODEL") or config.model
+    selected = replace(config, model=review_model,
+                       context_length=config.context_length if review_model == config.model else None)
+    context, budget, _ = context_settings(selected.context_length)
     schema = Review.model_json_schema()
     schema['$defs']['Claim']['properties']['segment_id']['enum'] = list(segments)
     schema['$defs']['Claim']['properties']['fact_id']['enum'] = ['',*facts]
     schema = compact_schema(schema)
     if estimate_tokens({"messages": messages, "format": schema}) > budget:
         raise ValueError("Источники проверки превышают бюджет контекста. Сузьте ответ; проверка не выполнена")
-    selected = ModelConfig(config.provider, os.getenv("VERIFIER_MODEL") or config.model, config.api_key, config.endpoint)
     output = min(1536, context - budget - 512)
     if selected.uses_completions:
-        payload = await complete(selected, messages, schema, output)
+        try:
+            payload = await complete(selected, messages, schema, output, concise=True)
+        except CompletionError as exc:
+            retry_output = min(4096, context - budget - 512)
+            if not selected.cloud or exc.code not in {"length", "empty"} or retry_output <= output:
+                raise
+            messages.append({"role":"system","content":"Верни сразу JSON-объект с массивом claims, без Markdown и пояснений."})
+            payload = await complete(selected, messages, schema, retry_output, concise=True)
     else:
         async with httpx.AsyncClient(timeout=110) as http:
             response = await http.post(selected.ollama_url + "/api/chat", json={"model": selected.model, "messages": messages,

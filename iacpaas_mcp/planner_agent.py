@@ -22,7 +22,7 @@ overview — развёрнутые сведения об объекте и св
 resources — какие базы подключены; structure — разделы баз и онтологий. В subject можно назвать несколько ресурсов через ; или союз и. Для общего списка онтологий subject=онтологии;
 materials — список и ПОЛНОЕ количество марок. class_name выбирай из реального каталога. Al означает класс сплавов на основе алюминия. Для «сколько материалов содержат Cr» materials, element=Cr, class_name="", без порога и рейтинга;
 composition — химический состав ТОЧНОЙ марки subject, например 12Х18Н10Т;
-sum_bounds — сумма нижних или верхних границ содержания нескольких элементов одной марки: subject — точная марка, elements — символы элементов, sum_bound — lower или upper. Если сторона неясна, спроси. Минимум нельзя заменять максимумом или нулём.
+sum_bounds — сумма нижних или верхних границ содержания нескольких элементов одной марки: subject — точная марка, elements — символы элементов, sum_bound — lower или upper. Для топ-N элементов в составе одной марки укажи elements_top=N, elements оставь пустым; сервер сам отсортирует числовые границы. Для суммы оставшихся элементов после топ-N укажи exclude_top_elements=true и сохрани марку и сторону границы из предыдущего расчёта. «В этом материале» относится к последней однозначно названной марке. Если сторона неясна, спроси. Минимум нельзя заменять максимумом или нулём.
 sum_rank — только когда пользователь просит сложить значения границ одного элемента по нескольким материалам. Для просьбы показать первые N материалов по наибольшей или наименьшей границе используй rank, даже если в вопросе есть «топ». element — символ, bound — lower/upper. Для всего справочника или всех результатов фильтра передай aggregation_scope="all": limit тогда ограничивает только показанные строки. Для первых N позиций рейтинга aggregation_scope="top", limit=N, order="desc" для наибольших или "asc" для наименьших. Для числовых условий или условий наличия заполни conditions и condition_mode. Поле subject оставь пустым. Для суммы нескольких элементов одной марки используй sum_bounds. Сумма, список состава и рейтинг — отдельные задачи. Сначала разбери смысл вопроса целиком, включая перефразировки и уточнения по предыдущему ходу.
 compare — состав нескольких точных марок через ; в subject;
 element — карточка химического элемента по русскому имени или символу, например Железо или Fe;
@@ -117,10 +117,34 @@ def guard_plan(plan, question, history):
     return plan
 
 
+def remaining_elements_plan(question, history):
+    """Continue a top-components sum on the same material and snapshot."""
+    if not sum_request(question) or not re.search(r'\b(?:остат\w*|оставш\w*|остальн\w*)', question, re.I):
+        return None
+    match = re.search(r'\b(?:помимо|кроме|исключая|за\s+вычетом|без)\s+топ[\s\-‑–—]*(\d{1,3})\b', question, re.I)
+    if not match or not 1 <= int(match[1]) <= 50:
+        return None
+    previous = next((turn['query_plan'] for turn in reversed(history or []) if turn.get('query_plan')), None)
+    if not previous or previous.get('operation') != 'sum_bounds' or not previous.get('elements_top'):
+        return None
+    if requested_sum_bound(question) not in {None, previous.get('sum_bound')}:
+        return None
+    return KnowledgePlan(operation='sum_bounds', subject=previous['subject'],
+                         sum_bound=previous['sum_bound'],
+                         elements_top=int(match[1]), exclude_top_elements=True, dataset=previous.get('dataset', ''))
+
+
 def guard_sum_plan(plan, question, history):
     """Check explicit constraints while leaving interpretation and plan construction to the model."""
+    remainder = remaining_elements_plan(question, history)
+    if remainder and plan.operation != 'catalog':
+        if plan.operation != 'sum_bounds':
+            raise ValueError('Продолжи расчёт для предыдущей марки через sum_bounds с exclude_top_elements=true.')
+        return remainder
     bound = requested_sum_bound(question)
-    scope = requested_material_sum_scope(question)
+    top_elements = re.search(
+        r'\b(?:топ[\s\-‑–—]*|(?:первых|первые)\s+)(\d{1,3})\s+(?:химическ\w*\s+)?элемент\w*', question, re.I)
+    scope = None if top_elements else requested_material_sum_scope(question)
     symbols = {normalize(symbol) for symbol in mentioned_elements(question)}
     if plan.operation == 'catalog':
         return plan
@@ -139,6 +163,11 @@ def guard_sum_plan(plan, question, history):
                      and re.search(r'наибольш|наименьш|рейтинг|\bтоп\b|по\s+(?:убыван|возрастан)', text))
     if plan.operation == 'sum_rank' and shows_ranking and not sum_request(question):
         raise ValueError('Пользователь просит показать позиции рейтинга. Выбери operation=rank. sum_rank вычисляет сумму, которой в вопросе нет.')
+    if top_elements:
+        count = int(top_elements[1])
+        if plan.operation != 'sum_bounds' or not 1 <= count <= 50:
+            raise ValueError('Для рейтинга элементов внутри одной марки используй sum_bounds с elements_top от 1 до 50.')
+        plan = plan.model_copy(update={'elements_top': count, 'elements': []})
     if plan.operation == 'sum_rank' and 'aggregation_scope' not in plan.model_fields_set:
         # Some providers omit optional keys even after selecting the correct operation.
         # An explicit scope from the user must never fall back to the legacy top default.
@@ -162,7 +191,8 @@ def guard_sum_plan(plan, question, history):
         return plan
     planned_elements = {normalize(e) for e in plan.elements}
     subject = normalize(plan.subject)
-    if not subject or ';' in plan.subject or len(planned_elements) < 2 or not symbols <= planned_elements:
+    missing_elements = plan.elements_top is None and (len(planned_elements) < 2 or not symbols <= planned_elements)
+    if not subject or ';' in plan.subject or missing_elements:
         raise ValueError('Для суммы в одной марке укажи её точное название и все запрошенные элементы.')
     if not re.search(r'(?<!\w)' + re.escape(subject) + r'(?!\w)', normalize(question)) and not any(
         normalize((turn.get('query_plan') or {}).get('subject', '')) == subject for turn in history or []
@@ -200,7 +230,7 @@ def dialogue_context(history, budget):
 def contextual_plan(question,history):
     """Resolve unambiguous read-only continuations; never reuse an old textual answer."""
     if sum_request(question):
-        return None
+        return remaining_elements_plan(question, history)
     previous=next((m.get('query_plan') for m in reversed(history or []) if m.get('query_plan')),None)
     # Paged filters may have no subject at all.
     if re.search(r'следующ|дальше|продолжи\s+список',question.casefold()):
@@ -229,7 +259,7 @@ async def run_planned_agent(client, question, model, ollama_url, trace_file, his
             handle.write(json.dumps({"time":time.time(),**event},ensure_ascii=False)+"\n")
     trace({"event":"model_config","provider":llm_config.provider if llm_config else "ollama","model":llm_config.model if llm_config else model})
     tokens_in=tokens_out=0
-    context,budget,output=context_settings()
+    context,budget,output=context_settings(llm_config.context_length if llm_config else None)
     definitions=(await client.list_tools()).tools
     tool=next(t for t in definitions if t.name=="query_knowledge")
     schema=compact_schema(KnowledgePlan.model_json_schema())

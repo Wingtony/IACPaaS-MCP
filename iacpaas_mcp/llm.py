@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+from uuid import uuid4
 
 import httpx
 
+from .context import context_settings
 from .credentials import protect
 
 from .paths import DATA
@@ -19,6 +21,8 @@ PROVIDERS = {
     "anthropic": {"name": "Anthropic · Claude", "models": ["claude-haiku-4-5", "claude-sonnet-4-5"], "env": "ANTHROPIC_API_KEY", "url": "https://api.anthropic.com/v1"},
     "gemini": {"name": "Google · Gemini", "models": ["gemini-3.8-flash", "gemini-2.5-flash"], "env": "GEMINI_API_KEY", "url": "https://generativelanguage.googleapis.com/v1beta/openai"},
     "deepseek": {"name": "DeepSeek", "models": ["deepseek-flash"], "env": "DEEPSEEK_API_KEY", "url": "https://api.deepseek.com"},
+    "opencode-go": {"name": "OpenCode Go", "models": ["qwen3.8-flash", "qwen4-max", "glm-5.3-flash", "kimi-k3"],
+                    "env": "OPENCODE_GO_API_KEY", "url": "https://opencode.ai/inference/go/openai/v1"},
     "openrouter": {"name": "OpenRouter", "models": ["openai/gpt-4.1-mini", "anthropic/claude-haiku-4.5"], "env": "OPENROUTER_API_KEY", "url": "https://openrouter.ai/api/v1"},
 }
 
@@ -29,6 +33,8 @@ class ModelConfig:
     model: str
     api_key: str = field(default="", repr=False)
     endpoint: str = ""
+    session_id: str = field(default_factory=lambda: uuid4().hex, repr=False)
+    context_length: int | None = None
 
     @property
     def cloud(self):
@@ -72,7 +78,7 @@ def validate_choice(provider, model):
         raise ValueError("Укажите корректный API ID модели, до 150 символов")
 
 
-def get_config(default_model=None, provider=None, model=None):
+def get_config(default_model=None, provider=None, model=None, *, session_id=None):
     settings = load_settings()
     selected = provider or settings.get("provider") or os.getenv("LLM_PROVIDER", "ollama")
     if selected not in PROVIDERS:
@@ -86,7 +92,8 @@ def get_config(default_model=None, provider=None, model=None):
         endpoint = settings.get("ollama_url", "")
     elif selected == "llama_cpp":
         endpoint = validate_ollama_url(settings.get("llama_cpp_url") or os.getenv("LLAMA_CPP_URL", "http://127.0.0.1:11438"), "llama.cpp")
-    return ModelConfig(selected, chosen, key, endpoint)
+    window = settings.get("cloud_contexts", {}).get(selected, {}).get(chosen) if selected not in {"ollama", "llama_cpp"} else None
+    return ModelConfig(selected, chosen, key, endpoint, session_id or uuid4().hex, context_length=window)
 
 
 def public_settings(default_model=None):
@@ -96,15 +103,17 @@ def public_settings(default_model=None):
     return {"provider": selected.provider, "model": selected.model, "cloud": selected.cloud,
             "ollama_url": settings.get("ollama_url") or ollama_url(),
             "llama_cpp_url": settings.get("llama_cpp_url") or os.getenv("LLAMA_CPP_URL", "http://127.0.0.1:11438"),
+            "default_context_length": context_settings()[0],
             "providers": [{"id": key, "name": value["name"], "models": value["models"],
                            "saved_model": settings.get("models", {}).get(key, ""),
+                           "contexts": settings.get("cloud_contexts", {}).get(key, {}),
                            "key_source": "environment" if value["env"] and os.getenv(value["env"]) else "saved" if settings.get("keys", {}).get(key) else "none",
                            "key_saved": bool(os.getenv(value["env"], "") or settings.get("keys", {}).get(key))}
                           for key, value in PROVIDERS.items()]}
 
 
 def save_settings(data):
-    if not isinstance(data, dict) or set(data) - {"provider", "model", "api_key", "delete_key", "ollama_url", "llama_cpp_url"}:
+    if not isinstance(data, dict) or set(data) - {"provider", "model", "api_key", "delete_key", "ollama_url", "llama_cpp_url", "context_length"}:
         raise ValueError("Некорректные настройки модели")
     provider, model = data.get("provider"), data.get("model")
     validate_choice(provider, model)
@@ -124,6 +133,17 @@ def save_settings(data):
         settings["llama_cpp_url"] = validate_ollama_url(data["llama_cpp_url"], "llama.cpp")
     if provider == "llama_cpp" and key:
         raise ValueError("Локальный профиль llama.cpp работает без облачного ключа")
+    if "context_length" in data:
+        if provider in {"ollama", "llama_cpp"}:
+            raise ValueError("Настройка окна в интерфейсе доступна для облачных моделей")
+        window = data["context_length"]
+        if window is not None:
+            context_settings(window)
+        contexts = settings.setdefault("cloud_contexts", {}).setdefault(provider, {})
+        if window is None:
+            contexts.pop(model, None)
+        else:
+            contexts[model] = window
     settings["provider"] = provider
     settings.setdefault("models", {})[provider] = model
     if data.get("delete_key"):
@@ -172,7 +192,13 @@ def wire_schema(schema):
     return result
 
 
-async def complete(config, messages, schema, output_limit):
+class CompletionError(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+async def complete(config, messages, schema, output_limit, *, concise=False):
     """Normalize compatible-server responses into the agent's Ollama-shaped envelope."""
     validate_choice(config.provider, config.model)
     llama = config.provider == "llama_cpp"
@@ -180,13 +206,15 @@ async def complete(config, messages, schema, output_limit):
         raise ValueError("Для облачной модели сохраните API-ключ в настройках моделей")
     base = validate_ollama_url(config.endpoint, "llama.cpp") + "/v1" if llama else PROVIDERS[config.provider]["url"]
     headers = {} if llama else {"Authorization": "Bearer " + config.api_key}
+    if config.provider == "opencode-go":
+        headers.update({"User-Agent": "IACPaaS-Atlas/1.0", "x-opencode-session": config.session_id})
     if llama:
         endpoint = "/chat/completions"
         body = {"model": config.model, "messages": messages, "max_tokens": output_limit,
                 "temperature": 0, "stream": False, "reasoning_effort": "none",
                 "chat_template_kwargs": {"enable_thinking": False},
                 "response_format": {"type": "json_schema", "schema": schema}}
-    else:
+    elif config.provider in {"openai", "anthropic", "gemini"}:
         schema = wire_schema(schema)
     if config.provider == "openai":
         endpoint = "/responses"
@@ -210,6 +238,9 @@ async def complete(config, messages, schema, output_limit):
                 "response_format": {"type": "json_object"}}
         if config.provider == "gemini":
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "knowledge_plan", "schema": schema}}
+        if concise and (config.provider == "deepseek"
+                        or (config.provider == "opencode-go" and config.model.startswith("deepseek-"))):
+            body["reasoning_effort"] = "none"
     try:
         async with httpx.AsyncClient(timeout=120, follow_redirects=False, **({"trust_env": False} if llama else {})) as client:
             response = await client.post(base + endpoint, headers=headers, json=body)
@@ -228,18 +259,33 @@ async def complete(config, messages, schema, output_limit):
             if data.get("status") not in (None, "completed"):
                 raise ValueError()
             blocks = [c for item in data.get("output", []) if item.get("type") == "message" for c in item.get("content", [])]
-            if any(c.get("type") == "refusal" for c in blocks): raise ValueError()
+            if any(c.get("type") == "refusal" for c in blocks):
+                raise CompletionError("refused", "Модель явно отклонила запрос.")
             content = "".join(c["text"] for c in blocks if c.get("type") == "output_text")
         elif config.provider == "anthropic":
-            if data.get("stop_reason") in {"max_tokens", "refusal"}: raise ValueError()
+            if data.get("stop_reason") == "max_tokens":
+                raise CompletionError("length", "Ответ модели оборвался по лимиту.")
+            if data.get("stop_reason") == "refusal":
+                raise CompletionError("refused", "Модель явно отклонила запрос.")
             content = "".join(c["text"] for c in data["content"] if c.get("type") == "text")
         else:
             choice = data["choices"][0]
-            if choice.get("finish_reason") not in (None, "stop"): raise ValueError()
-            content = choice["message"]["content"]
-        if not isinstance(content, str) or not content.strip() or len(content) > 64000: raise ValueError()
+            finish_reason = choice.get("finish_reason")
+            if choice.get("message", {}).get("refusal") or finish_reason in {"content_filter", "refusal"}:
+                raise CompletionError("refused", "Модель явно отклонила запрос.")
+            if finish_reason == "length":
+                raise CompletionError("length", "Ответ модели оборвался по лимиту.")
+            if finish_reason not in (None, "stop"):
+                raise ValueError()
+            content = choice["message"].get("content")
+        if content is None or (isinstance(content, str) and not content.strip()):
+            raise CompletionError("empty", "Модель завершила запрос, но вернула пустой результат вместо JSON.")
+        if not isinstance(content, str) or len(content) > 64000:
+            raise ValueError()
         return {"message": {"role": "assistant", "content": content},
                 "prompt_eval_count": usage.get("input_tokens", usage.get("prompt_tokens", 0)),
                 "eval_count": usage.get("output_tokens", usage.get("completion_tokens", 0))}
+    except CompletionError:
+        raise
     except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-        raise ValueError("Модель вернула отказ, неполный или некорректный ответ") from None
+        raise ValueError("API модели вернул неполный или некорректный ответ") from None

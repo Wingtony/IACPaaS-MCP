@@ -85,6 +85,7 @@
     <label>API ID модели<input id="llm-model" list="llm-model-list" maxlength="150" required autocomplete="off"><datalist id="llm-model-list"></datalist></label>
     <label id="llm-endpoint-label"><span id="llm-endpoint-title">Адрес Ollama</span><input id="llm-endpoint" type="url" maxlength="500" placeholder="http://192.168.1.50:11434" autocomplete="off"><small>Адрес должен быть доступен серверу с Docker. localhost внутри контейнера означает сам контейнер.</small></label>
     <small>Можно выбрать пример или ввести точный ID модели из вашего аккаунта.</small>
+    <label id="llm-context-label" hidden>Окно контекста в токенах<input id="llm-context" type="number" min="4096" max="262144" step="1" list="llm-context-list"><datalist id="llm-context-list"><option value="32768"><option value="65536"><option value="131072"><option value="262144"></datalist><small>Пустое поле использует настройку сервера. Укажите число в пределах окна модели.</small></label>
     <label>API-ключ<input id="llm-key" type="password" autocomplete="off" maxlength="4096" placeholder="Новый ключ или оставьте сохранённый"></label>
     <small id="llm-key-status"></small>
     <label class="delete-key-label"><input id="llm-delete-key" type="checkbox">Удалить сохранённый ключ этого провайдера</label>
