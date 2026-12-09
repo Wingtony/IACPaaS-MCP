@@ -12,13 +12,20 @@ def execution_limits(max_steps=None):
     return steps,stagnant
 
 
-def context_settings():
-    """Per-request configuration shared by Ollama and application packing."""
-    context = int(os.getenv("AGENT_CONTEXT_LENGTH", "32768"))
-    output = int(os.getenv("OLLAMA_NUM_PREDICT", "2048"))
-    budget = int(os.getenv("AGENT_CONTEXT_BUDGET", str(context - max(2048, context // 4))))
-    if not 4096 <= context <= 262144:
+MIN_CONTEXT_LENGTH = 4096
+MAX_CONTEXT_LENGTH = 262144
+
+
+def context_settings(window=None):
+    """Use the cloud profile's window when set, or the server defaults."""
+    context = window if window is not None else int(os.getenv("AGENT_CONTEXT_LENGTH", "32768"))
+    if type(context) is not int or not MIN_CONTEXT_LENGTH <= context <= MAX_CONTEXT_LENGTH:
         raise ValueError("AGENT_CONTEXT_LENGTH должен быть от 4096 до 262144")
+    output = int(os.getenv("OLLAMA_NUM_PREDICT", "2048"))
+    if window is None:
+        budget = int(os.getenv("AGENT_CONTEXT_BUDGET", str(context - max(2048, context // 4))))
+    else:
+        budget = context - max(2048, context // 4, output + 512)
     if not 128 <= output <= context // 2:
         raise ValueError("OLLAMA_NUM_PREDICT должен быть от 128 до половины контекста")
     if not 1024 <= budget <= context - output - 512:

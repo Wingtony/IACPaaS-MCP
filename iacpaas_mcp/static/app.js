@@ -107,7 +107,7 @@ function verificationHTML(report) {
   if(report?.status==='verified_result' && report.rows===0 && report.query_plan?.operation!=='overview') report={...report,status:'empty_result'};
   if (!report?.status) report={status:'not_verified',scope:'',notice:'Для этого исторического ответа проверка не выполнялась. Повторите вопрос, чтобы получить ссылки на снимок базы.'};
   const checked = ['verified_fields','verified_result'].includes(report.status) && report.data_verified!==false;
-  const statusLabel={dialogue:'Ответ без нового запроса к базе',capabilities:'Справка о возможностях',verified_result:'Результат получен; сверка со снимками не применима',blocked:'Ответ не прошёл проверку',needs_clarification:'Запрос требует уточнения',empty_result:'Совпадений нет — проверьте условия',incomplete_result:'Результат неполный: часть баз недоступна',incomplete:report.data_verified?'Данные сверены; вопрос выполнен частично':'Полнота ответа не подтверждена'}[report.status] || 'Нет проверенных фактов базы';
+  const statusLabel={out_of_scope:'Запрос вне области АТЛАС',dialogue:'Ответ без нового запроса к базе',capabilities:'Справка о возможностях',verified_result:'Результат получен; сверка со снимками не применима',blocked:'Ответ не прошёл проверку',needs_clarification:'Запрос требует уточнения',empty_result:'Совпадений нет — проверьте условия',incomplete_result:'Результат неполный: часть баз недоступна',incomplete:report.data_verified?'Данные сверены; вопрос выполнен частично':'Полнота ответа не подтверждена'}[report.status] || 'Нет проверенных фактов базы';
   const sources = report.sources || [];
   const unavailableSum=report.request_coverage?.parts?.some(p=>p.id==='bound_sum'&&p.status==='unavailable');
   const coverageSummary=(sources.length||report.request_coverage)?`<div class="coverage-summary"><span><strong>Данные:</strong> ${checked||report.data_verified?'сверены с источниками':'сверка со снимками не подтверждена'}</span><span><strong>Части вопроса:</strong> ${unavailableSum?'для суммы недостаточно данных':report.request_coverage?.missing?.length?'остались невыполненные':report.request_coverage?.evaluated?'проверены приложением':'отдельно не проверялись'}</span></div>`:'';
@@ -327,6 +327,15 @@ async function loadQuestionBank(){
 loadQuestionBank().catch(()=>{});
 
 let modelSettings = null;
+function modelContextField() {
+  const item=modelSettings.providers.find(p=>p.id===$('llm-provider').value);
+  const local=item.id==='ollama'||item.id==='llama_cpp';
+  $('llm-context-label').hidden=local;
+  $('llm-context').disabled=local;
+  const model=$('llm-model').value.trim();
+  $('llm-context').value=Object.hasOwn(item.contexts, model)?item.contexts[model]:'';
+  $('llm-context').placeholder=String(modelSettings.default_context_length);
+}
 function modelFields() {
   const item=modelSettings.providers.find(p=>p.id===$('llm-provider').value);
   const local=item.id==='ollama'||item.id==='llama_cpp';
@@ -342,6 +351,7 @@ function modelFields() {
   $('llm-endpoint').value=(llama?modelSettings.llama_cpp_url:modelSettings.ollama_url)||'';
   $('llm-endpoint').required=local;
   $('llm-check').disabled=item.id!==modelSettings.provider;
+  modelContextField();
 }
 async function openModelSettings() {
   try {
@@ -354,13 +364,15 @@ $('model-settings').onclick=openModelSettings;
 $('model-name').parentElement.style.cursor='pointer';
 $('model-name').parentElement.onclick=openModelSettings;
 $('llm-provider').onchange=modelFields;
+$('llm-model').onchange=modelContextField;
 document.querySelectorAll('.model-close').forEach(button=>button.onclick=()=>$('model-dialog').close());
 $('model-dialog').addEventListener('close',()=>{$('llm-key').value='';});
 $('model-form').onsubmit=async event=>{
   event.preventDefault();$('llm-save').disabled=true;$('llm-error').hidden=true;
   try {
-    modelSettings=await api('/api/llm',{method:'POST',body:JSON.stringify({provider:$('llm-provider').value,model:$('llm-model').value.trim(),api_key:$('llm-key').value.trim(),delete_key:$('llm-delete-key').checked,...($('llm-provider').value==='ollama'?{ollama_url:$('llm-endpoint').value.trim()}:$('llm-provider').value==='llama_cpp'?{llama_cpp_url:$('llm-endpoint').value.trim()}:{})})});
-    $('llm-key').value='';modelFields();await refreshStatus();$('question').dispatchEvent(new Event('input'));toast('Модель сохранена');
+    modelSettings=await api('/api/llm',{method:'POST',body:JSON.stringify({provider:$('llm-provider').value,model:$('llm-model').value.trim(),api_key:$('llm-key').value.trim(),delete_key:$('llm-delete-key').checked,...($('llm-provider').value==='ollama'?{ollama_url:$('llm-endpoint').value.trim()}:$('llm-provider').value==='llama_cpp'?{llama_cpp_url:$('llm-endpoint').value.trim()}:{context_length:$('llm-context').value===''?null:$('llm-context').valueAsNumber})})});
+    $('llm-key').value='';modelFields();await refreshStatus();
+    $('context-indicator').textContent=`Контекст: ${config.context_length.toLocaleString('ru')} · бюджет ≈${config.context_budget.toLocaleString('ru')}`;$('question').dispatchEvent(new Event('input'));toast('Модель сохранена');
   } catch(error){$('llm-error').hidden=false;$('llm-error').textContent=error.message;}
   finally{$('llm-save').disabled=false;}
 };

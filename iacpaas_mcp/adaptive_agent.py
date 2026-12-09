@@ -13,15 +13,16 @@ from .context import compact_schema, context_settings, estimate_tokens,execution
 from .evidence import EvidenceStore, digest, verify_derivation,READ_TOOLS
 from .progress import signature,fallback_ids
 from .knowledge import KnowledgePlan, verify_result, verification_status,mentioned_elements
-from .llm import complete
+from .llm import CompletionError, complete
 from .planner_agent import SYSTEM as DOMAIN_SYSTEM, dialogue_context, guard_plan,contextual_plan
-from .request_scope import capabilities_request,capabilities_answer,request_coverage,wants_overview,ranking_constraints,sum_request,required_parts
+from .request_scope import capabilities_request,capabilities_answer,request_coverage,wants_overview,ranking_constraints,sum_request,required_parts,unrelated_programming_request
 
 SYSTEM = """Ты агент графовой платформы IACPaaS. Сам решай, что нужно выяснить, какие инструменты использовать и когда данных достаточно.
-Верни JSON по схеме решения. Доступны call (вызвать MCP), finish (ответить по результатам), clarify (уточнить) и respond (ответить без нового чтения базы).
+Верни JSON по схеме решения. Доступны call (вызвать MCP), finish (ответить по результатам), clarify (уточнить), respond (ответить о работе АТЛАС или текущем диалоге) и out_of_scope (вопрос вне темы АТЛАС).
 call — {tool, arguments} либо null. evidence_ids — ID результатов для finish. question — текст только для clarify.
 sufficient — хватает ли данных. assessment — короткая оценка достаточности. answer — Markdown для finish или respond, иначе пустая строка.
 Для приветствия, объяснения принципа работы или вопроса о самом диалоге можно использовать respond. Указывай явно, если опираешься на прошлый ответ. Новые факты о базе получай через MCP, даже если знаешь их по памяти.
+Для вопросов вне темы АТЛАС, его диалога и базы IACPaaS выбирай out_of_scope: call=null, evidence_ids=[], answer="". Общие задания по программированию относятся к этой категории. Смешанный запрос обрабатывай по той части, которая относится к базе.
 Когда нужны точные пути ресурсов, получи их через list_inforesources. Никогда не угадывай путь или ID вершины.
 Инструменты и аргументы выбирай по схеме. Результат каждого вызова будет в следующем сообщении.
 Для состава, рейтингов, фильтров и сумм используй query_knowledge. Если элемент и критерии уже известны, вызывай предметную операцию сразу. Если пользователь сказал «все», это охват всей выборки. Для суммы по всей выборке передай aggregation_scope="all" внутри arguments.plan. Каталог запрашивай, когда нужно узнать доступные классы и названия.
@@ -69,13 +70,42 @@ def decision_schema(definitions, allowed_paths=None):
                      'required':['evidence_id','pointer'],'additionalProperties':False}},
         'required':['tool','arguments'],'additionalProperties':False})
     return {'type':'object','properties':{
-        'action':{'type':'string','enum':['call','finish','clarify','respond']},
+        'action':{'type':'string','enum':['call','finish','clarify','respond','out_of_scope']},
         'call':{'anyOf':[*cases,{'type':'null'}]}, 'evidence_ids':{'type':'array','items':{'type':'string'},'maxItems':12},
         'question':{'type':'string','maxLength':1000}, 'sufficient':{'type':'boolean'},
         'assessment':{'type':'string','maxLength':700},
         'answer':{'type':'string','maxLength':6000}},
         'required':['action','call','evidence_ids','question','sufficient','assessment','answer'],
         'additionalProperties':False, '$defs':defs}
+
+
+def schema_issue(validator, decision):
+    """Report the chosen tool's invalid fields without exposing model values."""
+    errors = list(validator.iter_errors(decision))
+    call = decision.get('call') if isinstance(decision, dict) else None
+    if isinstance(call, dict):
+        cases = validator.schema['properties']['call']['anyOf']
+        for index, schema in enumerate(cases):
+            if schema.get('properties', {}).get('tool', {}).get('enum') == [call.get('tool')]:
+                errors = [child for error in errors for child in (
+                    [item for item in error.context if item.schema_path[0] == index]
+                    if error.validator == 'anyOf' and list(error.path) == ['call'] else [error]
+                )]
+                break
+    issues = []
+    for error in errors[:3]:
+        path = '.'.join(map(str, error.absolute_path)) or 'решение'
+        if error.validator == 'required':
+            issues.extend(f'Укажи {path}.{key}' for key in error.validator_value if key not in error.instance)
+            continue
+        elif error.validator == 'additionalProperties':
+            detail = 'оставь только поля ' + ', '.join(error.schema['properties'])
+        elif error.validator == 'enum' and len(error.validator_value) <= 6:
+            detail = 'допустимые значения: ' + ', '.join(map(str, error.validator_value))
+        else:
+            detail = 'проверь тип или ограничение ' + error.validator
+        issues.append(path + ': ' + detail)
+    return '; '.join(dict.fromkeys(issues))
 
 
 def result_data(result):
@@ -231,6 +261,19 @@ async def run_adaptive_agent(client,question,model,ollama_url,trace_file,max_ste
         with trace_file.open('a',encoding='utf-8') as f:
             f.write(json.dumps({'time':time.time(),**event},ensure_ascii=False)+'\n')
     trace({'event':'runtime','mode':'adaptive','model':model,'provider':llm_config.provider if llm_config else 'ollama','max_steps':max_steps,'max_stagnant':stagnant_limit,'think':False})
+    async def out_of_scope(scope):
+        answer = 'Я могу искать и проверять данные в IACPaaS, а также отвечать на вопросы о работе АТЛАС и текущем диалоге.'
+        report = {'event':'verification','status':'out_of_scope','complete':False,'data_verified':False,
+                  'meaning_verified':False,'scope':scope,'sources':[],'notice':'Запрос вне предметной области АТЛАС.'}
+        trace(report); await emit(report)
+        event = {'event':'answer','answer':answer,'tokens_in':tokens_in,'tokens_out':tokens_out}
+        trace(event); await emit(event)
+        return answer
+
+    tokens_in = tokens_out = 0
+    if unrelated_programming_request(question):
+        return await out_of_scope(resource_path or 'Все подключённые базы')
+
     definitions=(await client.list_tools()).tools
     tools={t.name:t for t in definitions}
     listed=await client.call_tool('list_inforesources',{'limit':100})
@@ -258,8 +301,7 @@ async def run_adaptive_agent(client,question,model,ollama_url,trace_file,max_ste
     store=EvidenceStore(trace_file.parent/(trace_file.stem+'-sources'),scope=scope)
     observations=[]; repeats={}; write_results={}; seen_roots={p:{''} for p in allowed_paths}
     completed_reads={};progress_seen=set();stagnant=0;last_issue=''
-    tokens_in=tokens_out=0
-    context,budget,output=context_settings()
+    context,budget,output=context_settings(llm_config.context_length if llm_config else None)
 
     async def finish(ids, sufficient, assessment, exhausted=False,stop_reason=None, explanation=''):
         if not ids or any(i not in store.records and i not in write_results for i in ids):
@@ -343,6 +385,8 @@ async def run_adaptive_agent(client,question,model,ollama_url,trace_file,max_ste
             if llm_config and llm_config.uses_completions:
                 try:payload=await complete(llm_config,messages,schema,output)
                 except httpx.TimeoutException:return await stop('model_timeout','Модель не ответила за отведённое время.')
+                except CompletionError as exc:
+                    return await stop('model_output_' + exc.code, str(exc))
                 except (httpx.HTTPError,ValueError):return await stop('model_error','Ошибка подключения или формата ответа модели.')
             else:
                 keep=os.getenv('AGENT_KEEP_ALIVE','-1')
@@ -369,12 +413,9 @@ async def run_adaptive_agent(client,question,model,ollama_url,trace_file,max_ste
                 decision=json.loads(content)
                 if isinstance(decision, dict):
                     check_resource_path(decision.get('call'), allowed_paths, seen_roots)
-                errors=list(validator.iter_errors(decision))
-                if errors:
-                    rejected_call = decision.get('call') if isinstance(decision,dict) else None
-                    if isinstance(rejected_call,dict) and rejected_call.get('tool') == 'get_subgraph':
-                        raise ValueError('Для get_subgraph нужны arguments.path (ИР), arguments.root (путь из matches[].path, пусто для корня ИР), arguments.depth (0–5).')
-                    raise ValueError('Решение не соответствует JSON Schema. Используйте action/call/evidence_ids/question/sufficient/assessment/answer.')
+                issue = schema_issue(validator, decision)
+                if issue:
+                    raise ValueError('Исправь JSON-решение: ' + issue)
                 trace({'event':'decision','step':step,**decision})
                 if decision['action']=='clarify':
                     if not decision['question'].strip():raise ValueError('Укажите вопрос уточнения')
@@ -387,6 +428,10 @@ async def run_adaptive_agent(client,question,model,ollama_url,trace_file,max_ste
                     trace({'event':'verification',**report});await emit({'event':'verification',**report})
                     trace({'event':'answer','answer':answer});await emit({'event':'answer','answer':answer,'tokens_in':tokens_in,'tokens_out':tokens_out})
                     return answer
+                if decision['action']=='out_of_scope':
+                    if required_parts(question) or contextual_plan(question, history):
+                        raise ValueError('Этот вопрос относится к базе или предыдущему предметному запросу. Используй MCP.')
+                    return await out_of_scope(scope)
                 if decision['action']=='respond':
                     answer = decision['answer'].strip()
                     if not answer or decision['call'] is not None or decision['evidence_ids']:

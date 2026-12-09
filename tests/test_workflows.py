@@ -226,7 +226,7 @@ def count_step():
 
 @pytest.mark.parametrize("pointer,expected", [("/nodes","confirmed"),("/missing","reference_error"),("/answer","reference_error")])
 def test_claim_verifier_downgrades_invented_source_bindings(monkeypatch,pointer,expected):
-    async def complete(*args):
+    async def complete(*args, **kwargs):
         return {"message":{"content":json.dumps({"claims":[{"segment_id":"A1", "status":"confirmed", "fact_id":"T0"+pointer}]})}}
     monkeypatch.setattr(verifier,"complete",complete)
     report=asyncio.run(verifier.verify_answer("Сколько?","8 вершин",[count_step()],ModelConfig("deepseek","test","fake")))
@@ -235,7 +235,7 @@ def test_claim_verifier_downgrades_invented_source_bindings(monkeypatch,pointer,
 
 
 def test_claim_verifier_reports_unknown_fragment_without_crashing(monkeypatch):
-    async def complete(*args):
+    async def complete(*args, **kwargs):
         return {"message":{"content":json.dumps({"claims":[{"segment_id":"A999", "status":"not_in_data"}]})}}
     monkeypatch.setattr(verifier,"complete",complete)
     report=asyncio.run(verifier.verify_answer("Сколько?","8 вершин",[count_step()],ModelConfig("deepseek","test","fake")))

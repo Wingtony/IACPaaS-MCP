@@ -201,7 +201,7 @@ def create_app(db_path=None, server=None, open_url=None, shutdown_callback=None,
             model_available = bool(selected.api_key)
         async with Client(mcp) as client:
             tools = (await client.list_tools()).tools
-        window,input_budget,output_limit=context_settings()
+        window,input_budget,output_limit=context_settings(selected.context_length)
         return JSONResponse({"context_length":window,"context_budget":input_budget,"output_limit":output_limit,"csrf": csrf, "model": selected.model, "provider":selected.provider, "cloud":selected.cloud, "online": online, "model_available": model_available,
                              "backend": os.getenv("IACPAAS_BACKEND", "mock"), "tools": len(tools),
                              "write_enabled": os.getenv("IACPAAS_ALLOW_WRITE", "false").lower() == "true", "docker":os.getenv('ATLAS_DOCKER','false').lower()=='true', "review_version":3, "dialogue_version":1})
@@ -219,7 +219,7 @@ def create_app(db_path=None, server=None, open_url=None, shutdown_callback=None,
                 await unload_model(previous.model,previous.ollama_url)
             return JSONResponse(public_settings(model))
         except (ValueError, TypeError, OSError):
-            return JSONResponse({"error":"Не удалось сохранить настройки. Проверьте провайдера, API ID, ключ и доступ к локальному хранилищу."},status_code=400)
+            return JSONResponse({"error":"Не удалось сохранить настройки. Проверьте провайдера, API ID, окно контекста, ключ и доступ к локальному хранилищу."},status_code=400)
 
     async def check_model(request):
         selected = get_config(default_model=model)
@@ -289,7 +289,7 @@ def create_app(db_path=None, server=None, open_url=None, shutdown_callback=None,
             return JSONResponse({"error": "В этом диалоге уже выполняется запрос"}, status_code=409)
         if sum(not run["done"] for run in runs.values()) >= 4:
             return JSONResponse({"error": "Очередь заполнена. Дождитесь завершения запросов"}, status_code=429)
-        selected = get_config(default_model=model)
+        selected = get_config(default_model=model, session_id=chat["id"])
         if selected.cloud and not selected.api_key:
             return JSONResponse({"error":"Сначала сохраните API-ключ в настройках моделей"},status_code=400)
         # Bound transient event memory while preserving durable conversations.
@@ -444,7 +444,7 @@ def create_app(db_path=None, server=None, open_url=None, shutdown_callback=None,
             question=next((m["content"] for m in reversed(chat["messages"][:index]) if m["role"]=="user"),"")
             from .verifier import verify_answer
             async with verification_lock, lock:
-                task=asyncio.create_task(verify_answer(question,message['content'],message.get('steps',[]),get_config(default_model=model)))
+                task=asyncio.create_task(verify_answer(question,message['content'],message.get('steps',[]),get_config(default_model=model, session_id=chat["id"])))
                 review_tasks[chat['id']]=task
                 try:
                     report=await asyncio.wait_for(task,timeout=120)

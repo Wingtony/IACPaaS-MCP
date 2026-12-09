@@ -24,6 +24,10 @@ class KnowledgePlan(BaseModel):
     class_name: str = Field(default="", max_length=150, description="Класс материалов, например Бронзы; пусто — все классы")
     element: str = Field(default="", max_length=40, description="Символ элемента для rank/filter/sum_rank, например Cr")
     elements: list[str] = Field(default_factory=list,max_length=10,description="Для materials: компоненты, указанные в составе. Для sum_bounds: символы складываемых элементов")
+    elements_top: int | None = Field(default=None, ge=1, le=50,
+        description="Для sum_bounds: сколько наибольших числовых границ взять из состава одной марки; elements оставь пустым")
+    exclude_top_elements: bool = Field(default=False,
+        description="Для sum_bounds вместе с elements_top: исключить первые N, сложить остальные числовые границы")
     sum_bound: Literal["lower", "upper"] | None = Field(default=None, description="Только для sum_bounds: нижние или верхние границы каждого элемента")
     aggregation_scope: Literal["top", "all"] = Field(
         default="top", description="Для sum_rank: all — все подходящие материалы; top — первые limit позиций рейтинга"
@@ -435,7 +439,9 @@ def query_graphs(plan, graphs, configured_paths):
         if op == "sum_bounds" and (
             len(subjects) != 1 or plan.sum_bound is None
             or len({normalize(e.strip()) for e in plan.elements if e.strip()}) != len(plan.elements)
-            or len(plan.elements) < 2 or plan.conditions
+            or (len(plan.elements) < 2 if plan.elements_top is None else bool(plan.elements))
+            or (plan.exclude_top_elements and plan.elements_top is None)
+            or plan.conditions
         ):
             result["status"] = "clarify"
             return finish("Для суммы укажите одну марку, два или более разных элемента и сторону границ: нижние или верхние.")
@@ -453,6 +459,35 @@ def query_graphs(plan, graphs, configured_paths):
                 side_name = "нижних" if side == "lower" else "верхних"
                 values = []
                 reference(r, ptr, label(n))
+                if plan.elements_top is not None:
+                    by_symbol = {}
+                    for component in comps:
+                        by_symbol.setdefault(normalize(component["element"]), []).append(component)
+                    eligible = [entries[0] for entries in by_symbol.values()
+                                if len(entries) == 1 and entries[0]["unit"] == "%" and entries[0][side] is not None]
+                    eligible.sort(key=lambda c:(-c[side], normalize(c["element"])))
+                    selected = eligible[plan.elements_top:] if plan.exclude_top_elements else eligible[:plan.elements_top]
+                    result["rows"] = [[c["element"], f'{c["text"]} %', number(c[side]) + " %"] for c in selected]
+                    result["total"] = len(selected)
+                    summary = f"**{label(n)}. Сумма {side_name} границ топ-{plan.elements_top} элементов.**"
+                    if plan.exclude_top_elements:
+                        summary = f"**{label(n)}. Сумма {side_name} границ после исключения топ-{plan.elements_top}.**"
+                        skipped = ", ".join(c["element"] for c in eligible[:plan.elements_top])
+                        if skipped:
+                            summary += f" Исключены из рейтинга: {skipped}."
+                    if selected and (plan.exclude_top_elements or len(selected) == plan.elements_top):
+                        result["sum_percent_points"] = number(sum(c[side] for c in selected))
+                        summary += f" **{result['sum_percent_points']} %**."
+                    else:
+                        result["status"] = "empty"
+                        if plan.exclude_top_elements:
+                            summary += " После исключения топа числовых границ для суммы не осталось."
+                        else:
+                            summary += f" Доступно только {len(selected)} числовых границ. Полную сумму вычислить нельзя."
+                    excluded = len(by_symbol) - len(eligible)
+                    if excluded:
+                        summary += f" Исключено элементов без однозначной числовой границы в процентах: {excluded}."
+                    return finish(summary + ("\n\n" + table(["Элемент", "Запись в базе", "Граница для суммы"], result["rows"]) if selected else ""))
                 for element in plan.elements:
                     matches = [c for c in comps if normalize(c["element"]) == normalize(element)]
                     comp = matches[0] if len(matches) == 1 else None

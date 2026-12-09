@@ -25,6 +25,16 @@ def requested_sum_bound(question):
     return ('lower' if lower else 'upper') if lower != upper else None
 
 
+def unrelated_programming_request(question):
+    """Recognize direct programming requests that have no project context."""
+    text = question.casefold()
+    if re.search(r'\b(?:атлас\w*|iacpaas|mcp|ollama|opencode|llama\.cpp|справочник\w*|сплав\w*)\b', text):
+        return False
+    asks_to_create = re.search(r'\b(?:напиш\w*|сгенериру\w*|реализу\w*|созда\w*|write|generate|implement)\b', text)
+    programming = re.search(r'\b(?:скрипт\w*|python|питон\w*|javascript|typescript|powershell|bash|hello world)\b', text)
+    return bool(asks_to_create and programming)
+
+
 def capabilities_request(question):
     text=question.casefold().replace('ё','е').strip(' ?!.')
     return bool(re.fullmatch(r'(?:привет|здравствуй(?:те)?|что\s+(?:ты|вы)\s+(?:вообще\s+)?(?:можешь|можете|умеешь|умеете)(?:\s+(?:сделать|делать))?|(?:какие|покажи)\s+(?:у\s+тебя\s+)?возможности|чем\s+(?:ты\s+)?(?:можешь\s+)?(?:мне\s+)?помочь|как\s+(?:тобой|вами)\s+пользоваться|помощь|help)',text))
@@ -104,7 +114,7 @@ def request_coverage(question, records):
                 if data.get('status')=='ok' and data.get('complete',True):
                     answered.add('bound_sum')
                     details.pop('bound_sum', None)
-                elif 'bound_sum' not in answered and data.get('status')=='empty' and (data.get('rows') or operation=='sum_rank'):
+                elif 'bound_sum' not in answered and data.get('status')=='empty' and (data.get('rows') or operation=='sum_rank' or plan.get('elements_top') is not None):
                     details['bound_sum']='unavailable'
             if data.get('status')!='ok':continue
             if operation=='overview':
